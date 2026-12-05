@@ -102,6 +102,8 @@ All metadata, script and artifact requests require HTTPS through every redirect.
 | [hermes](https://hermes-agent.nousresearch.com/docs/getting-started/installation) | Latest stable tag cloned in-process (pure-Go git, depth 1; no git executable); checksum-pinned uv, Python 3.14 and the vendor's pinned PM install run from the owned prefix |
 | [agy](https://antigravity.google/download) | Official updater manifest and SHA-512 artifact, without its system setup handoff |
 | [muse](https://dev.meta.ai/lp/muse-code) | Native muse-stable channel/release manifest, SHA-256 and exact artifact size; restricted downloads fail without authentication |
+| [tuiauto](https://github.com/lmctl-ai/tuiauto-dist/releases) | lmctl tool (Windows x64): drives terminal apps in hidden ConPTY sessions; `lmctl terminal` runs sessions in it on Windows. Release zip, SHA-256 from SHA256SUMS; not a provider (no launch backends) |
+| [guiauto](https://github.com/lmctl-ai/guiauto-dist/releases) | lmctl tool (Windows x64): GUI automation and console typing (`lmctl terminal --move`). Release zip, SHA-256 from SHA256SUMS; not a provider (no launch backends) |
 | claudemock | Unavailable as a standalone CLI: it is an lmctl fixture. Enable LMCTL_ENABLE_MOCK_PROVIDER=1 in lmctl. No fake installation/version is substituted. |
 
 Gemini CLI's current vendor guide still supports npm installation, but describes

@@ -1359,6 +1359,76 @@
         },
         "npm_package": "@moonshot-ai/kimi-code"
       }
+    },
+    {
+      "id": "tuiauto",
+      "binary": "tuiauto",
+      "source": "https://github.com/lmctl-ai/tuiauto-dist",
+      "recipes": {
+        "windows": {
+          "channel": "release",
+          "repository": "lmctl-ai/tuiauto-dist",
+          "asset": "tuiauto-windows-{assetarch}.zip",
+          "archive_binary": "tuiauto",
+          "checksums": "SHA256SUMS",
+          "bin": "bin/tuiauto.exe",
+          "bin_dir": "bin",
+          "update_url": "https://github.com/lmctl-ai/tuiauto-dist/releases"
+        }
+      },
+      "launch_config": {
+        "version": 1,
+        "backends": {
+          "mock": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          },
+          "ollama-cloud": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          },
+          "ollama-local": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          }
+        },
+        "npm_package": ""
+      }
+    },
+    {
+      "id": "guiauto",
+      "binary": "guiauto",
+      "source": "https://github.com/lmctl-ai/guiauto-dist",
+      "recipes": {
+        "windows": {
+          "channel": "release",
+          "repository": "lmctl-ai/guiauto-dist",
+          "asset": "guiauto-windows-{assetarch}.zip",
+          "archive_binary": "guiauto",
+          "checksums": "SHA256SUMS",
+          "bin": "bin/guiauto.exe",
+          "bin_dir": "bin",
+          "update_url": "https://github.com/lmctl-ai/guiauto-dist/releases"
+        }
+      },
+      "launch_config": {
+        "version": 1,
+        "backends": {
+          "mock": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          },
+          "ollama-cloud": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          },
+          "ollama-local": {
+            "supported": false,
+            "reason": "Not a provider; an lmctl tool"
+          }
+        },
+        "npm_package": ""
+      }
     }
   ]
 }
