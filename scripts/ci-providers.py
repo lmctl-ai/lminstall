@@ -98,4 +98,9 @@ pathlib.Path('provider-results.json').write_text(json.dumps(summary,indent=2)+'\
 with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as out:
  out.write('| Provider | Outcome | Version / precise reason |\n|---|---|---|\n')
  for r in summary:out.write('| '+r['provider']+' | '+r['state']+' | '+r.get('version',r.get('reason','')).replace('\n',' ').replace('|','\\|')+' |\n')
-sys.exit(1 if failed else 0)
+# Best effort (owner 2026-12-05: no kimi subscription now): still installed and reported, a failure does not block the release.
+BEST_EFFORT={'kimi','kimifix'}
+blocking=[r['provider'] for r in summary if r['state']=='failed' and r['provider'] not in BEST_EFFORT]
+ignored=[r['provider'] for r in summary if r['state']=='failed' and r['provider'] in BEST_EFFORT]
+if ignored:print('best effort, not blocking: '+', '.join(ignored),flush=True)
+sys.exit(1 if blocking else 0)

@@ -27,6 +27,8 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2022]
         provider: [claude, codex, gemini, copilot, opencode, kimi, qwen, pi, dsh, miniplayer, lmplayer, hermes, agy]
     runs-on: ${{ matrix.os }}
+    # best effort (owner 2026-12-05: no kimi subscription now): reported, never blocks the release
+    continue-on-error: ${{ matrix.provider == 'kimi' }}
     defaults:
       run:
         shell: bash
