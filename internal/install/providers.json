@@ -1308,7 +1308,7 @@
         "darwin": {
           "channel": "release",
           "repository": "lmctl-ai/kimi-code",
-          "asset": "kimi-code-macos-{assetarch}{archive}",
+          "asset": "kimi-code-darwin-{assetarch}{archive}",
           "archive_binary": "kimi",
           "checksums": "SHA256SUMS",
           "bin": "bin/kimi",

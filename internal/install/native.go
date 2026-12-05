@@ -113,7 +113,7 @@ func (m *Manager) kimi(ctx context.Context, p Provider, r Recipe, dir string) (s
 			return "", "", "", e
 		}
 	}
-	if e = os.Rename(candidate, dest); e != nil {
+	if e = renameSettled(candidate, dest); e != nil {
 		return "", "", "", e
 	}
 	region := filepath.Join(dir, "home", ".kimi-code", "region")
@@ -209,7 +209,7 @@ func (m *Manager) muse(ctx context.Context, p Provider, r Recipe, dir string) (s
 	if e != nil {
 		return "", "", "", e
 	}
-	if e = os.Rename(candidate, dest); e != nil {
+	if e = renameSettled(candidate, dest); e != nil {
 		return "", "", "", e
 	}
 	return bin, m.expand(r.BinDir, dir), verified, nil

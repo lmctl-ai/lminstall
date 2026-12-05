@@ -262,7 +262,7 @@ func copyExecutable(source, dest string) error {
 	if e = os.Chmod(tmp, 0755); e != nil {
 		return e
 	}
-	return os.Rename(tmp, dest)
+	return renameSettled(tmp, dest)
 }
 
 func withoutSystemInstallers(dir, path string) (string, error) {
