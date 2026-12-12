@@ -6,6 +6,15 @@ lminstall is a single static Go application that installs, verifies, upgrades an
 
 Read `durable-memory/index.md` first, then only the chapters relevant to your task. The README holds the full behavior contract.
 
+## Relationships
+
+```repo-map
+repo: lmctl-ai/lminstall
+depends_on: lmctl-ai/miniplayer, lmctl-ai/lmplayer, lmctl-ai/kimi-code, url:github.com/lmctl-ai/tuiauto-dist/releases, lmctl-ai/guiauto-dist, npm:@lmctl-ai/lmctl # Installs these distributions, including the lmctl CLI from npm.
+publishes_to: npm:@lmctl-ai/lminstall, url:github.com/lmctl-ai/lminstall/releases # Publishes release binaries and the npm launcher.
+dependents: lmctl-ai/provider-mock-e2e, lmctlhq/claude-ollama-live-runner, lmctlhq/lmctl-mono
+```
+
 ## Build and test
 
 ```sh
