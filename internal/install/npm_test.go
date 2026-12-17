@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -307,5 +308,285 @@ func TestReleaseTagPatternSkipsUnrelatedLatest(t *testing.T) {
 	res, e := m.Apply(context.Background(), "install", "tool")
 	if e != nil || res.State != "installed" {
 		t.Fatalf("%+v %v", res, e)
+	}
+}
+
+func TestWindowsNPMInstallAndUpgradePublishWorkingPOSIXShims(t *testing.T) {
+	tag := "1.0.0"
+	pkgs := map[string]map[string]fakePkg{
+		"@lmctl-ai/lmctl": {
+			"1.0.0": {
+				meta: map[string]any{"bin": map[string]string{"lmctl": "bin/lmctl", "lmscript": "bin/lmscript"}},
+				files: map[string]string{
+					"bin/lmctl":    "#!/usr/bin/env node\nconsole.log('lmctl 1.0.0 ' + process.argv.slice(2).join('|'));\n",
+					"bin/lmscript": "#!/usr/bin/env node\nconsole.log('lmscript 1.0.0');\n",
+					"package.json": `{"name":"@lmctl-ai/lmctl","version":"1.0.0"}`,
+				},
+			},
+			"2.0.0": {
+				meta: map[string]any{"bin": map[string]string{"lmctl": "bin/lmctl", "lmscript": "bin/lmscript"}},
+				files: map[string]string{
+					"bin/lmctl":    "#!/usr/bin/env node\nconsole.log('lmctl 2.0.0 ' + process.argv.slice(2).join('|'));\n",
+					"bin/lmscript": "#!/usr/bin/env node\nconsole.log('lmscript 2.0.0');\n",
+					"package.json": `{"name":"@lmctl-ai/lmctl","version":"2.0.0"}`,
+				},
+			},
+		},
+	}
+	tags := map[string]string{"@lmctl-ai/lmctl": tag}
+	fakeRegistry(t, pkgs, tags, "")
+
+	m, f := fixture(t)
+	m.OS = "windows"
+	m.Root = filepath.Join(m.Root, "space 雪 & literal")
+	m.Manifest.Providers[0].ID = "lmctl"
+	m.Manifest.Providers[0].Binary = "lmctl"
+	m.Manifest.Providers[0].Recipes["windows"] = Recipe{
+		Channel: "npm",
+		Package: "@lmctl-ai/lmctl@latest",
+		Bin:     "npm/lmctl.cmd",
+		BinDir:  "npm",
+	}
+	f.output = "lmctl 1.0.0\n"
+
+	ctx := context.Background()
+	res, e := m.Apply(ctx, "install", "lmctl")
+	if e != nil || res.State != "installed" {
+		t.Fatalf("install failed: %+v %v", res, e)
+	}
+	npmDir := filepath.Join(m.dir("lmctl"), "npm")
+	for _, name := range []string{"lmctl", "lmscript"} {
+		if _, err := os.Stat(filepath.Join(npmDir, name+".cmd")); err != nil {
+			t.Fatalf("missing Windows .cmd shim %s.cmd after install: %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(npmDir, name)); err != nil {
+			t.Fatalf("missing Windows POSIX shim %s after install: %v", name, err)
+		}
+	}
+
+	// Simulate an upgrade (the exact scenario where npm/lmctl disappeared).
+	tags["@lmctl-ai/lmctl"] = "2.0.0"
+	f.output = "lmctl 2.0.0\n"
+	res, e = m.Apply(ctx, "upgrade", "lmctl")
+	if e != nil || res.State != "installed" {
+		t.Fatalf("upgrade failed: %+v %v", res, e)
+	}
+	for _, name := range []string{"lmctl", "lmscript"} {
+		if _, err := os.Stat(filepath.Join(npmDir, name+".cmd")); err != nil {
+			t.Fatalf("missing Windows .cmd shim %s.cmd after upgrade: %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(npmDir, name)); err != nil {
+			t.Fatalf("missing Windows POSIX shim %s after upgrade: %v", name, err)
+		}
+	}
+
+	// Removing or corrupting the POSIX shim or its target must mark status broken and trigger repair on install.
+	posixShim := filepath.Join(npmDir, "lmctl")
+	if err := os.Remove(posixShim); err != nil {
+		t.Fatal(err)
+	}
+	st, err := m.Status(ctx, "lmctl")
+	if err != nil || st.State != "broken" {
+		t.Fatalf("missing POSIX shim accepted as %+v (%v)", st, err)
+	}
+	// Repeat install must repair the missing POSIX shim.
+	res, err = m.Apply(ctx, "install", "lmctl")
+	if err != nil || res.State != "installed" {
+		t.Fatalf("repair install failed: %+v %v", res, err)
+	}
+	if _, err := os.Stat(posixShim); err != nil {
+		t.Fatalf("repair install did not restore POSIX shim: %v", err)
+	}
+
+	// Deleting the target referenced by the POSIX shim must also be detected as broken.
+	target := filepath.Join(npmDir, "node_modules", "@lmctl-ai", "lmctl", "bin", "lmctl")
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	st, err = m.Status(ctx, "lmctl")
+	if err != nil || st.State != "broken" {
+		t.Fatalf("missing shim target accepted as %+v (%v)", st, err)
+	}
+	// Repair again before testing execution.
+	if _, err = m.Apply(ctx, "install", "lmctl"); err != nil {
+		t.Fatalf("second repair failed: %v", err)
+	}
+
+	// Verify execution via a shared POSIX forwarding shim (like ~/.local/bin/lmctl) in sh.
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	localBin := filepath.Join(t.TempDir(), ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	forwarded := filepath.Join(localBin, "lmctl")
+	quotedTarget := "'" + strings.ReplaceAll(filepath.ToSlash(posixShim), "'", "'\"'\"'") + "'"
+	if err := os.WriteFile(forwarded, []byte("#!/bin/sh\nexec "+quotedTarget+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if runtime.GOOS == "windows" {
+		if _, err := exec.LookPath("node"); err != nil {
+			t.Skip("node not available on Windows host")
+		}
+		out, err := exec.Command(shPath, forwarded, "--version", "two words").CombinedOutput()
+		if err != nil {
+			t.Fatalf("Git Bash shim failed: %v\n%s", err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != "lmctl 2.0.0 --version|two words" {
+			t.Fatalf("unexpected shim output: %q", got)
+		}
+	} else {
+		// Provide a fake node and fake uname/cygpath to exercise both POSIX and Git Bash path conversion.
+		stubBin := t.TempDir()
+		nodeStub := "#!/bin/sh\nprintf 'NODE:%s:%s\\n' \"$1\" \"$2|$3\"\n"
+		if err := os.WriteFile(filepath.Join(stubBin, "node"), []byte(nodeStub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(shPath, forwarded, "--version", "two words")
+		cmd.Env = append(os.Environ(), "PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("POSIX shim failed: %v\n%s", err, out)
+		}
+		wantPrefix := "NODE:" + filepath.ToSlash(target) + ":--version|two words"
+		if got := strings.TrimSpace(string(out)); got != wantPrefix {
+			t.Fatalf("unexpected POSIX shim output:\ngot:  %q\nwant: %q", got, wantPrefix)
+		}
+
+		// Also exercise the MINGW + cygpath -m conversion branch.
+		if err := os.WriteFile(filepath.Join(stubBin, "uname"), []byte("#!/bin/sh\necho MINGW64_NT-10.0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stubBin, "cygpath"), []byte("#!/bin/sh\nprintf 'C:%s\\n' \"$2\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd = exec.Command(shPath, forwarded, "--version", "two words")
+		cmd.Env = append(os.Environ(), "PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err = cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("MINGW cygpath shim failed: %v\n%s", err, out)
+		}
+		wantMingw := "NODE:C:" + filepath.ToSlash(target) + ":--version|two words"
+		if got := strings.TrimSpace(string(out)); got != wantMingw {
+			t.Fatalf("unexpected MINGW shim output:\ngot:  %q\nwant: %q", got, wantMingw)
+		}
+	}
+}
+
+func TestWindowsNPMNativeExeShim(t *testing.T) {
+	fakeRegistry(t, map[string]map[string]fakePkg{
+		"native-tool": {
+			"1.0.0": {
+				meta: map[string]any{"bin": map[string]string{"native-tool": "bin/native-tool.exe"}},
+				files: map[string]string{
+					"bin/native-tool.exe": "MZ",
+					"package.json":        `{"name":"native-tool","version":"1.0.0"}`,
+				},
+			},
+		},
+	}, map[string]string{"native-tool": "1.0.0"}, "")
+	m, _ := fixture(t)
+	m.OS = "windows"
+	m.Manifest.Providers[0].ID = "native-tool"
+	m.Manifest.Providers[0].Binary = "native-tool"
+	m.Manifest.Providers[0].Recipes["windows"] = Recipe{
+		Channel: "npm",
+		Package: "native-tool@latest",
+		Bin:     "npm/native-tool.cmd",
+		BinDir:  "npm",
+	}
+	res, err := m.Apply(context.Background(), "install", "native-tool")
+	if err != nil || res.State != "installed" {
+		t.Fatalf("install failed: %+v %v", res, err)
+	}
+	npmDir := filepath.Join(m.dir("native-tool"), "npm")
+	body, err := os.ReadFile(filepath.Join(npmDir, "native-tool"))
+	if err != nil {
+		t.Fatalf("missing POSIX shim for native .exe npm bin: %v", err)
+	}
+	if strings.Contains(string(body), "exec node ") {
+		t.Fatalf("native .exe shim should not invoke node:\n%s", body)
+	}
+	if !strings.Contains(string(body), `exec "$basedir/node_modules/native-tool/bin/native-tool.exe" "$@"`) {
+		t.Fatalf("native .exe shim missing direct exec:\n%s", body)
+	}
+}
+
+func TestVerifyNPMShimValidation(t *testing.T) {
+	for _, bad := range []string{"", "/abs/path", `bad"; rm -rf x`, "bad'quote", "bad$var", "bad`cmd`", "bad\nline"} {
+		if _, err := npmPosixShim(bad, false); err == nil {
+			t.Fatalf("unsafe POSIX shim path accepted: %q", bad)
+		}
+	}
+
+	prefix := t.TempDir()
+	rel := "node_modules/pkg/bin/tool.js"
+	target := filepath.Join(prefix, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdText, err := npmCmdShim(rel, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	posixText, err := npmPosixShim(rel, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmdPath := filepath.Join(prefix, "tool.cmd")
+	posixPath := filepath.Join(prefix, "tool")
+	if err := os.WriteFile(cmdPath, []byte(cmdText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(posixPath, []byte(posixText), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNPMShim(prefix, "tool"); err != nil {
+		t.Fatalf("valid shims rejected: %v", err)
+	}
+
+	// Changed POSIX shim must fail.
+	if err := os.WriteFile(posixPath, []byte("#!/bin/sh\necho tampered\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNPMShim(prefix, "tool"); err == nil {
+		t.Fatal("tampered POSIX shim accepted")
+	}
+
+	// Escaping target must fail.
+	escaped := strings.ReplaceAll(posixText, rel, "../../escape.js")
+	if err := os.WriteFile(posixPath, []byte(escaped), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNPMShim(prefix, "tool"); err == nil {
+		t.Fatal("escaping POSIX shim target accepted")
+	}
+
+	// Restore valid POSIX shim, then tamper with .cmd shim.
+	if err := os.WriteFile(posixPath, []byte(posixText), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cmdPath, []byte("@ECHO off\r\necho wrong\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNPMShim(prefix, "tool"); err == nil {
+		t.Fatal("tampered .cmd shim accepted")
+	}
+
+	// Restore valid .cmd shim, then delete target.
+	if err := os.WriteFile(cmdPath, []byte(cmdText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyNPMShim(prefix, "tool"); err == nil {
+		t.Fatal("shim with missing target accepted")
 	}
 }

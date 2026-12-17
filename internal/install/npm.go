@@ -680,7 +680,8 @@ func binEntries(v *npmVersion) (map[string]string, error) {
 }
 
 // linkBins publishes the root package's executables the way a global npm
-// install does: <prefix>/bin symlinks on POSIX, .cmd shims in the prefix on Windows.
+// install does: <prefix>/bin symlinks on POSIX, and both .cmd and POSIX sh
+// shims in the prefix on Windows (so cmd/PowerShell and Git Bash both work).
 func linkBins(prefix, goos string, root *npmNode) error {
 	bins, e := binEntries(root.ver)
 	if e != nil {
@@ -694,7 +695,7 @@ func linkBins(prefix, goos string, root *npmNode) error {
 		if e != nil {
 			return e
 		}
-		if _, e = os.Stat(target); e != nil {
+		if info, e := os.Stat(target); e != nil || info.IsDir() {
 			return fmt.Errorf("%s: declared bin %s is missing", root.ver.Name, entry)
 		}
 		if goos == "windows" {
@@ -702,16 +703,22 @@ func linkBins(prefix, goos string, root *npmNode) error {
 			if e != nil {
 				return e
 			}
-			if strings.ContainsAny(rel, "\r\n\"%") {
-				return fmt.Errorf("package path cannot be represented by a Windows shim: %q", rel)
+			isExe := strings.EqualFold(filepath.Ext(target), ".exe")
+			cmdText, e := npmCmdShim(rel, isExe)
+			if e != nil {
+				return e
 			}
-			var text string
-			if strings.EqualFold(filepath.Ext(target), ".exe") {
-				text = "@ECHO off\r\n\"%~dp0\\" + rel + "\" %*\r\n"
-			} else {
-				text = "@ECHO off\r\nSETLOCAL\r\nSET \"_prog=node\"\r\nIF EXIST \"%~dp0\\node.exe\" SET \"_prog=%~dp0\\node.exe\"\r\n\"%_prog%\" \"%~dp0\\" + rel + "\" %*\r\n"
+			posixText, e := npmPosixShim(rel, isExe)
+			if e != nil {
+				return e
 			}
-			if e = os.WriteFile(filepath.Join(prefix, name+".cmd"), []byte(text), 0o644); e != nil {
+			if e = os.WriteFile(filepath.Join(prefix, name+".cmd"), []byte(cmdText), 0o644); e != nil {
+				return e
+			}
+			if e = os.WriteFile(filepath.Join(prefix, name), []byte(posixText), 0o755); e != nil {
+				return e
+			}
+			if e = verifyNPMShim(prefix, name); e != nil {
 				return e
 			}
 			continue
@@ -731,8 +738,111 @@ func linkBins(prefix, goos string, root *npmNode) error {
 		if e = os.Symlink(rel, link); e != nil {
 			return e
 		}
+		if info, e := os.Stat(link); e != nil || info.IsDir() {
+			return fmt.Errorf("%s: published bin link %s target is missing", root.ver.Name, link)
+		}
 	}
 	return nil
+}
+
+func npmCmdShim(rel string, isExe bool) (string, error) {
+	relWin := strings.ReplaceAll(filepath.ToSlash(rel), "/", "\\")
+	if relWin == "" || strings.HasPrefix(relWin, "\\") || strings.ContainsAny(relWin, "\r\n\"%") {
+		return "", fmt.Errorf("package path cannot be represented by a Windows shim: %q", rel)
+	}
+	if isExe {
+		return "@ECHO off\r\n\"%~dp0\\" + relWin + "\" %*\r\n", nil
+	}
+	return "@ECHO off\r\nSETLOCAL\r\nSET \"_prog=node\"\r\nIF EXIST \"%~dp0\\node.exe\" SET \"_prog=%~dp0\\node.exe\"\r\n\"%_prog%\" \"%~dp0\\" + relWin + "\" %*\r\n", nil
+}
+
+func npmPosixShim(rel string, isExe bool) (string, error) {
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.ContainsAny(relSlash, "\r\n\"'$`\\") {
+		return "", fmt.Errorf("package path cannot be represented by a POSIX shim: %q", rel)
+	}
+	header := "#!/bin/sh\n" +
+		"self=$0\n" +
+		"case \"$(uname -s 2>/dev/null)\" in\n" +
+		"  CYGWIN*|MINGW*|MSYS*)\n" +
+		"    if command -v cygpath >/dev/null 2>&1; then\n" +
+		"      self=$(cygpath -m \"$self\")\n" +
+		"    fi\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"basedir=$(dirname \"$self\")\n"
+	if isExe {
+		return header + "exec \"$basedir/" + relSlash + "\" \"$@\"\n", nil
+	}
+	return header +
+		"if [ -x \"$basedir/node.exe\" ]; then\n" +
+		"  exec \"$basedir/node.exe\" \"$basedir/" + relSlash + "\" \"$@\"\n" +
+		"elif [ -x \"$basedir/node\" ]; then\n" +
+		"  exec \"$basedir/node\" \"$basedir/" + relSlash + "\" \"$@\"\n" +
+		"else\n" +
+		"  exec node \"$basedir/" + relSlash + "\" \"$@\"\n" +
+		"fi\n", nil
+}
+
+var npmPosixShimTarget = regexp.MustCompile(`(?m)^[ \t]*exec (?:node )?"\$basedir/([^"\r\n]+)" "\$@"$`)
+
+// verifyNPMShim checks that both Windows .cmd and POSIX sh shims exist, match
+// the expected templates, and point at an existing target inside prefix.
+func verifyNPMShim(prefix, name string) error {
+	cmdPath := filepath.Join(prefix, name+".cmd")
+	cmdInfo, e := os.Stat(cmdPath)
+	if e != nil || cmdInfo.IsDir() {
+		return fmt.Errorf("missing npm Windows shim %s; run install to repair", cmdPath)
+	}
+	posixPath := filepath.Join(prefix, name)
+	posixInfo, e := os.Stat(posixPath)
+	if e != nil || posixInfo.IsDir() {
+		return fmt.Errorf("missing npm POSIX shim %s; run install to repair", posixPath)
+	}
+	posixBody, e := os.ReadFile(posixPath)
+	if e != nil {
+		return fmt.Errorf("unreadable npm POSIX shim %s: %w", posixPath, e)
+	}
+	match := npmPosixShimTarget.FindSubmatch(posixBody)
+	if match == nil {
+		return fmt.Errorf("invalid npm POSIX shim %s; run install to repair", posixPath)
+	}
+	rel := string(match[1])
+	target, e := relative(prefix, rel)
+	if e != nil {
+		return fmt.Errorf("invalid npm POSIX shim target in %s: %w", posixPath, e)
+	}
+	targetInfo, e := os.Stat(target)
+	if e != nil || targetInfo.IsDir() {
+		return fmt.Errorf("npm POSIX shim %s target %s is missing; run install to repair", posixPath, target)
+	}
+	isExe := strings.EqualFold(filepath.Ext(target), ".exe")
+	wantPosix, e := npmPosixShim(rel, isExe)
+	if e != nil || string(posixBody) != wantPosix {
+		return fmt.Errorf("changed npm POSIX shim %s; run install to repair", posixPath)
+	}
+	cmdBody, e := os.ReadFile(cmdPath)
+	if e != nil {
+		return fmt.Errorf("unreadable npm Windows shim %s: %w", cmdPath, e)
+	}
+	wantCmd, e := npmCmdShim(rel, isExe)
+	if e != nil || string(cmdBody) != wantCmd {
+		return fmt.Errorf("changed npm Windows shim %s; run install to repair", cmdPath)
+	}
+	return nil
+}
+
+func (m *Manager) checkNPMLauncher(p Provider, bin string) error {
+	binPath, e := relative(m.dir(p.ID), bin)
+	if e != nil {
+		return e
+	}
+	base := filepath.Base(binPath)
+	name := p.Binary
+	if ext := filepath.Ext(base); strings.EqualFold(ext, ".cmd") {
+		name = base[:len(base)-len(ext)]
+	}
+	return verifyNPMShim(filepath.Dir(binPath), name)
 }
 
 // npm installs a registry or GitHub package into <provider>/npm with no external
@@ -762,6 +872,11 @@ func (m *Manager) npm(ctx context.Context, p Provider, r Recipe, dir string) (st
 		return "", "", "", fmt.Errorf("npm recipe binary must be below npm/: %s", bin)
 	}
 	staged := filepath.ToSlash(filepath.Join(filepath.Base(stage), strings.TrimPrefix(binRel, "npm/")))
+	if m.OS == "windows" {
+		if e = m.checkNPMLauncher(p, staged); e != nil {
+			return "", "", "", e
+		}
+	}
 	version, e := m.verify(ctx, p, r, staged)
 	if e != nil {
 		return "", "", "", e
@@ -774,5 +889,10 @@ func (m *Manager) npm(ctx context.Context, p Provider, r Recipe, dir string) (st
 		return "", "", "", e
 	}
 	keep = true
+	if m.OS == "windows" {
+		if e = m.checkNPMLauncher(p, bin); e != nil {
+			return "", "", "", e
+		}
+	}
 	return bin, m.expand(r.BinDir, dir), version, nil
 }

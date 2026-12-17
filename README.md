@@ -35,7 +35,8 @@ For npm providers (Gemini, Pi, DSH, Miniplayer) lminstall contains a Go npm clie
 equivalent to a user-prefix `npm install -g`: registry packument, `latest` dist-tag
 and semver range resolution, optional and platform (`os`/`cpu`/`libc`) dependencies,
 `npm:` aliases, sha512 integrity-checked tarballs, hoisting, and bin links
-(`bin/` symlinks, `.cmd` shims on Windows). Lifecycle scripts are never executed
+(`bin/` symlinks on POSIX; `.cmd` and extension-less POSIX `sh` shims on Windows,
+verified against their target). Lifecycle scripts are never executed
 (as with `--ignore-scripts`). These packages are JavaScript, so running them (and
 the `--version` check) needs a `node` on PATH; npm itself is not needed.
 Claude Code, Codex, Copilot, OpenCode and Qwen use the vendors' native binary

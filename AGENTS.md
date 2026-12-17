@@ -28,5 +28,6 @@ go test ./...
 - Never start an external installer process; only the installed provider's own `--version` may run.
 - All network requests are HTTPS through every redirect; checksums are never skipped.
 - The provider manifest is `internal/install/providers.json`; keep README tables in step with it.
+- On Windows, both release launchers and npm-channel bin links must publish `.cmd` and extension-less POSIX `sh` shims (for Git Bash) and verify their targets exist.
 - No secrets, tokens or transcripts in the repository; do not change `.github/` workflows unless the task is about them. Pushes to `main` that touch non-Markdown files trigger the release workflow.
 - Update the relevant `durable-memory/` chapter when behavior or status changes.

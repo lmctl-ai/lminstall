@@ -199,6 +199,13 @@ func (m *Manager) Status(ctx context.Context, id string) (Result, error) {
 			return res, nil
 		}
 	}
+	if r.Channel == "npm" && m.OS == "windows" {
+		if e = m.checkNPMLauncher(p, rec.Bin); e != nil {
+			res.State = "broken"
+			res.Reason = e.Error()
+			return res, nil
+		}
+	}
 	res.State = "installed"
 	res.Version = v
 	res.Binary, _ = relative(dir, rec.Bin)

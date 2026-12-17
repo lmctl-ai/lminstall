@@ -14,5 +14,6 @@ lminstall installs, verifies, upgrades and uninstalls coding-provider CLIs from 
 
 - Each provider has its own owned prefix; unowned directories are refused and concurrent operations on one provider fail busy.
 - Install is idempotent only after the managed binary passes `--version`.
+- On Windows, release/hermes/claude launchers and npm-channel bin links each publish both `.cmd` and extension-less POSIX `sh` shims (for Git Bash) and validate them in `Status()` (including verifying that npm shim targets exist on disk).
 - All requests use HTTPS through every redirect; missing or wrong checksums fail before execution.
 - Child output goes to stderr; JSON stays on stdout. Exit codes: 1 operation failure, 2 invalid CLI or data, 3 declared unavailable distribution.
