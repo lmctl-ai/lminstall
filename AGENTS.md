@@ -10,7 +10,7 @@ Read `durable-memory/index.md` first, then only the chapters relevant to your ta
 
 ```repo-map
 repo: lmctl-ai/lminstall
-depends_on: lmctl-ai/miniplayer, lmctl-ai/lmplayer, lmctl-ai/kimi-code, lmctl-ai/tuiauto, lmctl-ai/guiauto-dist, npm:@lmctl-ai/lmctl # Installs these distributions, including the lmctl CLI from npm.
+depends_on: lmctl-ai/miniplayer, lmctl-ai/lmplayer, lmctl-ai/kimi-code, lmctl-ai/lmtui, lmctl-ai/lmgui, npm:@lmctl-ai/lmctl # Installs these distributions, including the lmctl CLI from npm.
 publishes_to: npm:@lmctl-ai/lminstall # Publishes release binaries and the npm launcher.
 dependents: lmctl-ai/provider-mock-e2e, lmctlhq/claude-ollama-live-runner, lmctlhq/lmctl-mono
 ```
