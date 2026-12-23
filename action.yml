@@ -56,7 +56,8 @@ runs:
         printf 'executable=%s\n' "$tool" >> "$GITHUB_OUTPUT"
         if [ -z "$INSTALL_ROOT" ]; then INSTALL_ROOT="$(echo "$RUNNER_TEMP" | tr '\\' '/')/lminstall-providers"; fi
         export LMINSTALL_ACTION_TOOL="$tool" LMINSTALL_ACTION_ROOT="$INSTALL_ROOT"
-        python - <<'PY'
+        py="$(command -v python || command -v python3)"
+        "$py" - <<'PY'
         import os,subprocess,uuid
         providers=os.environ['PROVIDERS'].split()
         if not providers and not (os.environ['LMCTL_RELEASE'] or os.environ['LMCTL_CANDIDATE']): raise SystemExit('name providers or lmctl-release')
@@ -75,7 +76,8 @@ runs:
         LMCTL_RELEASE_TOKEN: ${{ inputs.release-token || github.token }}
         TOOL: ${{ steps.install.outputs.executable }}
       run: |
-        python - <<'PY'
+        py="$(command -v python || command -v python3)"
+        "$py" - <<'PY'
         import json,os,subprocess
         args=[os.environ['TOOL'],'lmctl','--root',os.environ['LMINSTALL_ROOT'],'--release',os.environ['LMCTL_RELEASE']]
         if os.environ['LMCTL_CANDIDATE']: args+=['--candidate',os.environ['LMCTL_CANDIDATE']]
