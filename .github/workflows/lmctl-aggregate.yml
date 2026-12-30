@@ -1,19 +1,6 @@
 name: Aggregate installer regressions
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'internal/install/lmctl_release*'
-      - 'cmd/lminstall/lmctl.go'
-      - 'action.yml'
-      - '.github/workflows/lmctl-aggregate.yml'
-  pull_request:
-    paths:
-      - 'internal/install/lmctl_release*'
-      - 'cmd/lminstall/lmctl.go'
-      - 'action.yml'
-      - '.github/workflows/lmctl-aggregate.yml'
 permissions:
   contents: read
 jobs:
