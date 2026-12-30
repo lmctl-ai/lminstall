@@ -1,0 +1,415 @@
+package install
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/lmctl-ai/lminstall/internal/driver"
+)
+
+// RuleOptions configures rule-driven install/upgrade (behind the hidden switch).
+type RuleOptions struct {
+	Bytecode   []byte
+	RulesURL   string
+	HTTPClient *http.Client
+	Asked      string
+}
+
+type ruleHooks struct {
+	ctx        context.Context
+	m          *Manager
+	dir        string
+	id         string
+	channel    string
+	stage      string
+	archive    string
+	npmStage   string
+	binRel     string
+	binDirRel  string
+	linkCmd    string
+	linkFile   string
+	linkMode   string
+	verified   string
+	keepStage  bool
+	result     Result
+	publishErr error
+}
+
+func (h *ruleHooks) Cleanup() {
+	if h.archive != "" {
+		os.Remove(h.archive)
+		h.archive = ""
+	}
+	if h.stage != "" && !h.keepStage {
+		os.RemoveAll(h.stage)
+		h.stage = ""
+	}
+	if h.npmStage != "" && !h.keepStage {
+		os.RemoveAll(h.npmStage)
+		h.npmStage = ""
+	}
+}
+
+func (h *ruleHooks) Fetch(rawURL, digest string, size int64) error {
+	stage, err := os.MkdirTemp(h.dir, "payload-stage-")
+	if err != nil {
+		return err
+	}
+	h.stage = stage
+	name := "payload"
+	if strings.Contains(rawURL, ".tar.gz") {
+		name += ".tar.gz"
+	} else if strings.Contains(rawURL, ".zip") {
+		name += ".zip"
+	}
+	dest := filepath.Join(stage, name)
+	if err = download(h.ctx, rawURL, dest, digest); err != nil {
+		return err
+	}
+	if size > 0 {
+		st, statErr := os.Stat(dest)
+		if statErr != nil || st.Size() != size {
+			os.Remove(dest)
+			return fmt.Errorf("size mismatch for %s: expected %d bytes", rawURL, size)
+		}
+	}
+	h.archive = dest
+	return nil
+}
+
+func verifyFileDigest(path, digest string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var hasher hash.Hash
+	var want string
+	switch {
+	case strings.HasPrefix(digest, "sha512:"):
+		hasher = sha512.New()
+		want = strings.TrimPrefix(digest, "sha512:")
+	case strings.HasPrefix(digest, "sha256:"):
+		hasher = sha256.New()
+		want = strings.TrimPrefix(digest, "sha256:")
+	default:
+		return fmt.Errorf("unsupported digest %q", digest)
+	}
+	if _, err = io.Copy(hasher, f); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), want) {
+		return fmt.Errorf("checksum mismatch for %s", filepath.Base(path))
+	}
+	return nil
+}
+
+func (h *ruleHooks) Unpack(entry, digest string) error {
+	if h.archive == "" || h.stage == "" {
+		return errors.New("unpack requires a prior fetch")
+	}
+	targetDir := filepath.Join(h.stage, "unpacked")
+	isArchive := strings.HasSuffix(h.archive, ".tar.gz") || strings.HasSuffix(h.archive, ".zip")
+	var binPath string
+	if isArchive {
+		if err := extractArchive(h.archive, targetDir); err != nil {
+			return err
+		}
+		os.Remove(h.archive)
+		h.archive = ""
+		if entry != "" {
+			exact, err := relative(targetDir, entry)
+			if err == nil {
+				if st, statErr := os.Stat(exact); statErr == nil && !st.IsDir() {
+					binPath = exact
+				}
+			}
+			if binPath == "" {
+				var matches []string
+				base := filepath.Base(entry)
+				err = filepath.WalkDir(targetDir, func(p string, d os.DirEntry, werr error) error {
+					if werr != nil {
+						return werr
+					}
+					if !d.IsDir() && d.Name() == base {
+						matches = append(matches, p)
+					}
+					return nil
+				})
+				if err != nil {
+					return err
+				}
+				if len(matches) != 1 {
+					return fmt.Errorf("release bundle must contain one %s, found %d", base, len(matches))
+				}
+				binPath = matches[0]
+			}
+		}
+	} else {
+		binPath = h.archive
+		h.archive = ""
+	}
+	if binPath != "" {
+		if digest != "" {
+			if err := verifyFileDigest(binPath, digest); err != nil {
+				return err
+			}
+		}
+		if err := os.Chmod(binPath, 0o755); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(h.dir, binPath)
+		if err != nil {
+			return err
+		}
+		h.binRel = filepath.ToSlash(rel)
+		h.binDirRel = "bin"
+	}
+	h.channel = "release"
+	return nil
+}
+
+func (h *ruleHooks) NPM(spec string) error {
+	stage, err := os.MkdirTemp(h.dir, "npm-stage-")
+	if err != nil {
+		return err
+	}
+	h.npmStage = stage
+	npm := newNPMClient(h.m, h.m.Log)
+	root, err := npm.installInto(h.ctx, stage, spec, h.m.OS)
+	if err != nil {
+		return err
+	}
+	if err = linkBins(stage, h.m.OS, root); err != nil {
+		return err
+	}
+	h.channel = "npm"
+	return nil
+}
+
+func (h *ruleHooks) Link(command, file, mode string) error {
+	h.linkCmd = command
+	h.linkFile = file
+	h.linkMode = mode
+	return nil
+}
+
+func (h *ruleHooks) Publish(version string) error {
+	cmd := h.linkCmd
+	if cmd == "" {
+		cmd = h.id
+	}
+	if h.channel == "npm" {
+		if h.npmStage == "" {
+			return errors.New("npm publish requires a staged npm install")
+		}
+		bin := "npm/bin/" + cmd
+		binDir := "npm/bin"
+		if h.m.OS == "windows" {
+			bin = "npm/" + cmd + ".cmd"
+			binDir = "npm"
+		}
+		staged := filepath.ToSlash(filepath.Join(filepath.Base(h.npmStage), strings.TrimPrefix(bin, "npm/")))
+		r := Recipe{Channel: "npm", Bin: bin, BinDir: binDir}
+		p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
+		if existing, err := h.m.Manifest.Provider(h.id); err == nil {
+			p.LaunchConfig = existing.LaunchConfig
+			p.Source = existing.Source
+		}
+		if h.m.OS == "windows" {
+			if err := h.m.checkNPMLauncher(p, staged); err != nil {
+				return err
+			}
+		}
+		ver, err := h.m.verify(h.ctx, p, r, staged)
+		if err != nil {
+			return err
+		}
+		final := filepath.Join(h.dir, "npm")
+		if err = os.RemoveAll(final); err != nil {
+			return err
+		}
+		if err = os.Rename(h.npmStage, final); err != nil {
+			return err
+		}
+		h.npmStage = ""
+		if h.m.OS == "windows" {
+			if err := h.m.checkNPMLauncher(p, bin); err != nil {
+				return err
+			}
+		}
+		h.binRel = bin
+		h.binDirRel = binDir
+		h.verified = ver
+		h.keepStage = true
+		return h.writeReceipt(p)
+	}
+	if h.binRel == "" {
+		return errors.New("publish requires an unpacked executable")
+	}
+	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode}
+	p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
+	if existing, err := h.m.Manifest.Provider(h.id); err == nil {
+		p.Source = existing.Source
+	}
+	ver, err := h.m.verifiedVersion(h.ctx, p, r, h.binRel, strings.TrimPrefix(version, "v"))
+	if err != nil {
+		return err
+	}
+	if err = h.m.publishLauncher(p, h.binRel); err != nil {
+		return err
+	}
+	h.verified = ver
+	h.keepStage = true
+	return h.writeReceipt(p)
+}
+
+func (h *ruleHooks) writeReceipt(p Provider) error {
+	rec := receipt{
+		Provider: h.id,
+		Bin:      h.binRel,
+		BinDir:   h.binDirRel,
+		Version:  h.verified,
+		Channel:  h.channel,
+	}
+	b, _ := json.MarshalIndent(rec, "", "  ")
+	if err := os.WriteFile(filepath.Join(h.dir, "receipt.json"), b, 0o600); err != nil {
+		return err
+	}
+	h.result.Provider = h.id
+	h.result.State = "installed"
+	h.result.Version = h.verified
+	h.result.Channel = h.channel
+	h.result.Source = p.Source
+	h.result.Binary, _ = relative(h.dir, h.binRel)
+	h.result.BinDir, _ = relative(h.dir, h.binDirRel)
+	return nil
+}
+
+// ApplyRule installs or upgrades one provider using the thin bytecode driver.
+// Existing Manager.Apply remains the default unless explicitly opted in.
+func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions) (Result, error) {
+	id = strings.ToLower(id)
+	res := Result{Provider: id, State: "absent"}
+	if op != "install" && op != "upgrade" {
+		return res, fmt.Errorf("rule mode supports install or upgrade, got %q", op)
+	}
+	if m.Arch != "amd64" && m.Arch != "arm64" {
+		return res, fmt.Errorf("unsupported architecture %s", m.Arch)
+	}
+	if err := os.MkdirAll(filepath.Join(m.Root, "locks"), 0o700); err != nil {
+		return res, err
+	}
+	lock := filepath.Join(m.Root, "locks", id+".lock")
+	f, err := os.OpenFile(lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return res, fmt.Errorf("%s is busy: %s (remove only after its installer process has exited)", id, lock)
+	}
+	info, _ := f.Stat()
+	fmt.Fprintln(f, strconv.Itoa(os.Getpid()))
+	f.Close()
+	defer func() {
+		if now, e := os.Stat(lock); e == nil && os.SameFile(info, now) {
+			os.Remove(lock)
+		}
+	}()
+
+	dir := m.dir(id)
+	_, err = os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = os.MkdirAll(dir, 0o700); err != nil {
+			return res, err
+		}
+		if err = os.WriteFile(filepath.Join(dir, ".lminstall-owner"), []byte(id+"\n"), 0o600); err != nil {
+			return res, err
+		}
+	} else if err != nil {
+		return res, err
+	} else if err = owned(dir, id); err != nil {
+		return res, err
+	}
+
+	for _, sub := range []string{"bin", "home"} {
+		if err = os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
+			return res, err
+		}
+	}
+
+	bytecode := opts.Bytecode
+	if len(bytecode) == 0 {
+		loaded, loadErr := driver.LoadRules(ctx, driver.StoreOptions{
+			ManifestURL: opts.RulesURL,
+			CacheDir:    filepath.Join(m.Root, "rules"),
+			HTTPClient:  opts.HTTPClient,
+		})
+		if loadErr != nil {
+			return res, loadErr
+		}
+		if loaded.Notice != "" && m.Log != nil {
+			fmt.Fprintf(m.Log, "lminstall: %s\n", loaded.Notice)
+		}
+		bytecode = loaded.Bytecode
+	}
+
+	cpu := m.Arch
+	if cpu == "amd64" {
+		cpu = "x64"
+	}
+	libc := ""
+	if m.OS == "linux" {
+		libc = "glibc"
+		if m.OS == hostOS() && muslHost() {
+			libc = "musl"
+		}
+	}
+
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = client
+	}
+	hooks := &ruleHooks{ctx: ctx, m: m, dir: dir, id: id, result: res}
+	defer hooks.Cleanup()
+
+	plans, err := driver.Plan(ctx, driver.Options{
+		Bytecode:   bytecode,
+		OS:         m.OS,
+		CPU:        cpu,
+		Libc:       libc,
+		Asked:      opts.Asked,
+		HTTPClient: httpClient,
+		Filter:     []string{id},
+		Hooks:      hooks,
+	})
+	if err != nil {
+		res.State = "incomplete"
+		res.Reason = err.Error()
+		return res, err
+	}
+	if len(plans) != 1 {
+		return res, fmt.Errorf("expected one rule plan for %s, got %d", id, len(plans))
+	}
+	pl := plans[0]
+	if pl.Status == "unavailable" {
+		res.State = "unavailable"
+		res.Reason = pl.Reason
+		return res, errors.New(pl.Reason)
+	}
+	if pl.Status != "ok" {
+		res.State = "incomplete"
+		res.Reason = pl.Reason
+		return res, errors.New(pl.Reason)
+	}
+	return hooks.result, nil
+}

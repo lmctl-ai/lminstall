@@ -43,7 +43,18 @@ var (
 	errStopped   = errors.New("rule stopped")
 )
 
-// Options configures a thin-driver plan run.
+// ExecHooks performs real side effects when executing a rule.
+// When nil, the driver runs in dry-run plan mode.
+type ExecHooks interface {
+	Fetch(rawURL, digest string, size int64) error
+	Unpack(entry, digest string) error
+	NPM(spec string) error
+	Link(command, file, mode string) error
+	Publish(version string) error
+	Cleanup()
+}
+
+// Options configures a thin-driver plan or execution run.
 type Options struct {
 	Bytecode    []byte
 	Schema      []byte
@@ -56,6 +67,7 @@ type Options struct {
 	// OnAbort ends the process: a running rule cannot be stopped from outside.
 	OnAbort func(rule, reason string)
 	Filter  []string
+	Hooks   ExecHooks
 }
 
 // Step records one host operation requested by a bytecode rule.
@@ -96,6 +108,7 @@ type job struct {
 	asked      string
 	touch      func()
 	timedOut   *atomic.Bool
+	hooks      ExecHooks
 	plan       ProgramPlan
 	verified   bool
 	unverified bool // fetched data without a checksum yet
@@ -369,10 +382,17 @@ func (j *job) bind(r *lm.Registry) error {
 			} else {
 				cur.unverified = true
 			}
+			var parsedSize int64
 			if sizeStr != "" && sizeStr != "0" {
 				sz, err := strconv.ParseInt(sizeStr, 10, 64)
 				if err != nil || sz <= 0 || sz > maxDeclaredAssetBytes {
 					return lm.None(), lm.NewHostError("invalid fetch size: " + sizeStr)
+				}
+				parsedSize = sz
+			}
+			if cur.hooks != nil {
+				if err := cur.hooks.Fetch(rawURL, digest, parsedSize); err != nil {
+					return lm.None(), lm.NewHostError(err.Error())
 				}
 			}
 			cur.fetched = true
@@ -390,6 +410,11 @@ func (j *job) bind(r *lm.Registry) error {
 				}
 				cur.verified, cur.unverified = cur.fetched, false
 			}
+			if cur.hooks != nil {
+				if err := cur.hooks.Unpack(entry, digest); err != nil {
+					return lm.None(), lm.NewHostError(err.Error())
+				}
+			}
 			cur.record("unpack", entry, digest)
 			return lm.None(), nil
 		}),
@@ -403,6 +428,11 @@ func (j *job) bind(r *lm.Registry) error {
 			}
 			if spec != "" && !npmSpec.MatchString(spec) {
 				return lm.None(), lm.NewHostError("npm requires NAME@VERSION: " + spec)
+			}
+			if cur.hooks != nil {
+				if err := cur.hooks.NPM(spec); err != nil {
+					return lm.None(), lm.NewHostError(err.Error())
+				}
 			}
 			cur.usedNPM = cur.usedNPM || spec != ""
 			cur.record("npm", spec)
@@ -419,12 +449,22 @@ func (j *job) bind(r *lm.Registry) error {
 			if mode != "" && mode != "symlink" && mode != "exec" {
 				return lm.None(), lm.NewHostError("invalid link mode: " + mode)
 			}
+			if cur.hooks != nil {
+				if err := cur.hooks.Link(cmd, file, mode); err != nil {
+					return lm.None(), lm.NewHostError(err.Error())
+				}
+			}
 			cur.record("link", cmd, file, mode)
 			return lm.None(), nil
 		}),
 		reg("publish", 0, "void", func(cur *job, _ []lm.Value) (lm.Value, error) {
 			if cur.unverified || (!cur.verified && !cur.usedNPM) {
 				return lm.None(), lm.NewHostError("refusing to publish without checksum verification")
+			}
+			if cur.hooks != nil {
+				if err := cur.hooks.Publish(cur.plan.Version); err != nil {
+					return lm.None(), lm.NewHostError(err.Error())
+				}
 			}
 			cur.published = true
 			cur.record("publish")
@@ -552,6 +592,7 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 			asked:    opts.Asked,
 			touch:    touch,
 			timedOut: &timedOut,
+			hooks:    opts.Hooks,
 			plan: ProgramPlan{
 				Program: entry.Annotation,
 				OS:      osName,
@@ -604,6 +645,9 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 		}
 		ticker.Stop()
 
+		if opts.Hooks != nil && (j.stopped || callErr != nil || !j.published) {
+			opts.Hooks.Cleanup()
+		}
 		if j.stopped {
 			j.plan.Status = j.stopStatus
 			j.plan.Reason = j.stopMsg
