@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,13 +26,20 @@ import (
 const (
 	DefaultIdleTimeout    = 30 * time.Second
 	maxReadResponseBytes  = 1 * 1024 * 1024
-	maxDeclaredAssetBytes = 128 * 1024 * 1024
+	maxDeclaredAssetBytes = 1024 * 1024 * 1024 // Claude Code is over 300 MiB
+	maxHostCalls          = 500
+	maxReads              = 50
+	maxArgBytes           = 4096
+	maxRuleHeapBytes      = 256 * 1024 * 1024
 )
 
 var (
 	sha256Digest = regexp.MustCompile(`^sha256:[0-9a-fA-F]{64}$`)
 	sha512Digest = regexp.MustCompile(`^sha512:[0-9a-fA-F]{128}$`)
 	nextLinkRE   = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+	versionText  = regexp.MustCompile(`^v?[0-9][0-9A-Za-z.+_-]{0,63}$`)
+	npmSpec      = regexp.MustCompile(`^(?:@[0-9A-Za-z][0-9A-Za-z._-]*/)?[0-9A-Za-z][0-9A-Za-z._-]*@[0-9A-Za-z][0-9A-Za-z.+_-]*$`)
+	deviceName   = regexp.MustCompile(`(?i)^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)`)
 	errStopped   = errors.New("rule stopped")
 )
 
@@ -45,8 +53,9 @@ type Options struct {
 	Asked       string
 	HTTPClient  *http.Client
 	IdleTimeout time.Duration
-	OnTimeout   func(rule string, timeout time.Duration)
-	Filter      []string
+	// OnAbort ends the process: a running rule cannot be stopped from outside.
+	OnAbort func(rule, reason string)
+	Filter  []string
 }
 
 // Step records one host operation requested by a bytecode rule.
@@ -89,7 +98,11 @@ type job struct {
 	timedOut   *atomic.Bool
 	plan       ProgramPlan
 	verified   bool
+	unverified bool // fetched data without a checksum yet
 	fetched    bool
+	published  bool
+	calls      int
+	reads      int
 	usedNPM    bool
 	stopped    bool
 	stopStatus string
@@ -167,7 +180,8 @@ func isSafeRelPath(p string) bool {
 		return false
 	}
 	for _, seg := range strings.Split(norm, "/") {
-		if seg == ".." {
+		// Windows drops trailing dots and spaces, so ".. " would become "..".
+		if seg == ".." || (seg != "." && strings.TrimRight(seg, ". ") != seg) || deviceName.MatchString(seg) || strings.ContainsAny(seg, `<>"|?*`) {
 			return false
 		}
 	}
@@ -179,14 +193,43 @@ func isSafeCommand(name string) bool {
 	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, `/\:`) && !strings.ContainsAny(name, "\r\n\"'$`")
 }
 
+func secureURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil
+}
+
+// admit applies the limits that hold for every operation of a rule.
+func (j *job) admit(op string, args []lm.Value) error {
+	j.calls++
+	if j.calls > maxHostCalls {
+		return fmt.Errorf("rule made more than %d calls", maxHostCalls)
+	}
+	if j.published {
+		return fmt.Errorf("%s after publish", op)
+	}
+	for _, a := range args {
+		if len(a.Str) > maxArgBytes {
+			return fmt.Errorf("%s: argument exceeds %d bytes", op, maxArgBytes)
+		}
+		for _, c := range a.Str {
+			if c < 0x20 || c == 0x7f {
+				return fmt.Errorf("%s: argument has control characters", op)
+			}
+		}
+	}
+	return nil
+}
+
 func (j *job) record(op string, args ...string) {
 	j.plan.Steps = append(j.plan.Steps, Step{Op: op, Args: args})
 }
 
 func (j *job) read(rawURL string) (string, error) {
 	j.record("read", rawURL)
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" {
+	if j.reads++; j.reads > maxReads {
+		return "", fmt.Errorf("rule read more than %d addresses", maxReads)
+	}
+	if !secureURL(rawURL) {
 		return "", fmt.Errorf("read requires HTTPS: %s", rawURL)
 	}
 	c := *j.client
@@ -261,11 +304,17 @@ func (j *job) bind(r *lm.Registry) error {
 			if cur.timedOut.Load() {
 				return lm.None(), lm.NewHostError("rule timed out")
 			}
+			if err := cur.admit(name, args); err != nil {
+				return lm.None(), lm.NewHostError(err.Error())
+			}
 			return fn(cur, args)
 		})
 	}
 	checks := []error{
 		reg("names", 2, "void", func(cur *job, a []lm.Value) (lm.Value, error) {
+			if !strings.EqualFold(a[0].Str, cur.plan.Program) {
+				return lm.None(), lm.NewHostError("rule " + cur.plan.Program + " names another program: " + a[0].Str)
+			}
 			cur.plan.Name = a[0].Str
 			cur.plan.Summary = a[1].Str
 			return lm.None(), nil
@@ -294,21 +343,31 @@ func (j *job) bind(r *lm.Registry) error {
 			return lm.String(out), nil
 		}),
 		reg("want", 1, "bool", func(cur *job, a []lm.Value) (lm.Value, error) {
+			if !versionText.MatchString(a[0].Str) || cur.plan.Version != "" {
+				return lm.None(), lm.NewHostError("invalid version: " + a[0].Str)
+			}
 			cur.plan.Version = a[0].Str
+			if cur.asked != "" && strings.TrimPrefix(cur.asked, "v") != strings.TrimPrefix(a[0].Str, "v") {
+				return lm.None(), lm.NewHostError("version " + cur.asked + " was asked, but the rule selected " + a[0].Str)
+			}
 			cur.record("want", a[0].Str)
 			return lm.Bool(true), nil
 		}),
 		reg("fetch", 3, "void", func(cur *job, a []lm.Value) (lm.Value, error) {
 			rawURL, digest, sizeStr := a[0].Str, a[1].Str, a[2].Str
-			u, err := url.Parse(rawURL)
-			if err != nil || u.Scheme != "https" {
+			if !secureURL(rawURL) {
 				return lm.None(), lm.NewHostError("fetch requires HTTPS: " + rawURL)
+			}
+			if cur.unverified {
+				return lm.None(), lm.NewHostError("the file fetched before has no checksum")
 			}
 			if digest != "" {
 				if !isValidDigest(digest) {
 					return lm.None(), lm.NewHostError("invalid checksum digest: " + digest)
 				}
 				cur.verified = true
+			} else {
+				cur.unverified = true
 			}
 			if sizeStr != "" && sizeStr != "0" {
 				sz, err := strconv.ParseInt(sizeStr, 10, 64)
@@ -329,7 +388,7 @@ func (j *job) bind(r *lm.Registry) error {
 				if !isValidDigest(digest) {
 					return lm.None(), lm.NewHostError("invalid unpack checksum digest: " + digest)
 				}
-				cur.verified = true
+				cur.verified, cur.unverified = cur.fetched, false
 			}
 			cur.record("unpack", entry, digest)
 			return lm.None(), nil
@@ -339,13 +398,19 @@ func (j *job) bind(r *lm.Registry) error {
 			if spec == "" && !cur.fetched {
 				return lm.None(), lm.NewHostError("npm with empty spec requires a prior fetch")
 			}
-			cur.usedNPM = true
+			if spec == "" && cur.unverified {
+				return lm.None(), lm.NewHostError("npm refuses a fetched file without checksum")
+			}
+			if spec != "" && !npmSpec.MatchString(spec) {
+				return lm.None(), lm.NewHostError("npm requires NAME@VERSION: " + spec)
+			}
+			cur.usedNPM = cur.usedNPM || spec != ""
 			cur.record("npm", spec)
 			return lm.None(), nil
 		}),
 		reg("link", 3, "void", func(cur *job, a []lm.Value) (lm.Value, error) {
 			cmd, file, mode := a[0].Str, a[1].Str, a[2].Str
-			if !isSafeCommand(cmd) {
+			if !isSafeCommand(cmd) || !strings.EqualFold(cmd, cur.plan.Program) {
 				return lm.None(), lm.NewHostError("unsafe link command: " + cmd)
 			}
 			if !isSafeRelPath(file) {
@@ -358,16 +423,17 @@ func (j *job) bind(r *lm.Registry) error {
 			return lm.None(), nil
 		}),
 		reg("publish", 0, "void", func(cur *job, _ []lm.Value) (lm.Value, error) {
-			if !cur.verified && !cur.usedNPM {
+			if cur.unverified || (!cur.verified && !cur.usedNPM) {
 				return lm.None(), lm.NewHostError("refusing to publish without checksum verification")
 			}
+			cur.published = true
 			cur.record("publish")
 			return lm.None(), nil
 		}),
 		reg("stop", 2, "void", func(cur *job, a []lm.Value) (lm.Value, error) {
 			status, msg := a[0].Str, a[1].Str
-			if status == "" {
-				status = "error"
+			if status != "unavailable" {
+				status = "error" // a rule cannot stop with success
 			}
 			cur.stopped = true
 			cur.stopStatus = status
@@ -388,7 +454,7 @@ func (j *job) bind(r *lm.Registry) error {
 // dry-run mode (no downloads written, no commands executed).
 func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 	bytecode := opts.Bytecode
-	if len(bytecode) == 0 {
+	if bytecode == nil {
 		bytecode = programs.Bytecode
 	}
 	schema := opts.Schema
@@ -415,10 +481,10 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 	if idleTimeout <= 0 {
 		idleTimeout = DefaultIdleTimeout
 	}
-	onTimeout := opts.OnTimeout
-	if onTimeout == nil {
-		onTimeout = func(rule string, d time.Duration) {
-			fmt.Fprintf(os.Stderr, "lminstall: rule %s made no progress for %s; aborting\n", rule, d)
+	onAbort := opts.OnAbort
+	if onAbort == nil {
+		onAbort = func(rule, reason string) {
+			fmt.Fprintf(os.Stderr, "lminstall: rule %s %s; aborting\n", rule, reason)
 			os.Exit(1)
 		}
 	}
@@ -441,12 +507,29 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 	}
 	prog, err := lm.Load(bytecode, schema, reg)
 	if err != nil {
+		if strings.Contains(err.Error(), "schema mismatch") {
+			return nil, fmt.Errorf("these program rules need another lminstall version: %w", err)
+		}
 		return nil, fmt.Errorf("load programs bytecode: %w", err)
 	}
 
 	wanted := map[string]bool{}
 	for _, f := range opts.Filter {
 		wanted[strings.ToLower(f)] = true
+	}
+
+	known := map[string]bool{}
+	for _, entry := range prog.Entries() {
+		name := strings.ToLower(entry.Annotation)
+		if known[name] {
+			return nil, fmt.Errorf("two rules for %s", name)
+		}
+		known[name] = true
+	}
+	for name := range wanted {
+		if !known[name] {
+			return nil, fmt.Errorf("no rule for %s", name)
+		}
 	}
 
 	var results []ProgramPlan
@@ -488,9 +571,10 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 		if tick < 10*time.Millisecond {
 			tick = 10 * time.Millisecond
 		}
-		if tick > time.Second {
-			tick = time.Second
+		if tick > 20*time.Millisecond {
+			tick = 20 * time.Millisecond // a rule can double a string in no time
 		}
+		heapLimit := heapBytes() + maxRuleHeapBytes
 		ticker := time.NewTicker(tick)
 		var callErr error
 	waitLoop:
@@ -500,11 +584,17 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 				break waitLoop
 			case <-ticker.C:
 				last := time.Unix(0, lastProgress.Load())
+				reason := ""
 				if time.Since(last) >= idleTimeout {
+					reason = "made no progress for " + idleTimeout.String()
+				} else if heapBytes() > heapLimit {
+					reason = fmt.Sprintf("used more than %d MiB", maxRuleHeapBytes>>20)
+				}
+				if reason != "" {
 					timedOut.Store(true)
 					ticker.Stop()
-					onTimeout(entry.Annotation, idleTimeout)
-					return nil, fmt.Errorf("rule %s made no progress for %s", entry.Annotation, idleTimeout)
+					onAbort(entry.Annotation, reason)
+					return nil, fmt.Errorf("rule %s %s", entry.Annotation, reason)
 				}
 			case <-ctx.Done():
 				timedOut.Store(true)
@@ -520,8 +610,17 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 		} else if callErr != nil {
 			j.plan.Status = "error"
 			j.plan.Reason = callErr.Error()
+		} else if !j.published {
+			j.plan.Status = "error"
+			j.plan.Reason = "the rule ended without publish"
 		}
 		results = append(results, j.plan)
 	}
 	return results, nil
+}
+
+func heapBytes() uint64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	return sample[0].Value.Uint64()
 }

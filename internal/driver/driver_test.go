@@ -72,7 +72,7 @@ func TestPlanAllFourProgramsAcrossSixSystems(t *testing.T) {
 		case "/claude-code-releases/2.1.0/manifest.json":
 			w.Write([]byte(`{
 				"platforms": {
-					"linux-x64":      {"checksum":"` + hash64 + `","size":111},
+					"linux-x64":      {"checksum":"` + hash64 + `","size":326460080},
 					"linux-x64-musl": {"checksum":"` + hash64b + `","size":112},
 					"linux-arm64":    {"checksum":"` + hash64c + `","size":113},
 					"darwin-x64":     {"checksum":"` + hash64 + `","size":211},
@@ -105,7 +105,7 @@ func TestPlanAllFourProgramsAcrossSixSystems(t *testing.T) {
 		agyTarball    bool
 		agyLinkTarget string
 	}{
-		{"linux-amd64", true, "lmtui-linux-x64.tar.gz", "lmtui", "linux-x64", "claude", "111", true, "antigravity"},
+		{"linux-amd64", true, "lmtui-linux-x64.tar.gz", "lmtui", "linux-x64", "claude", "326460080", true, "antigravity"},
 		{"linux-amd64-musl", true, "lmtui-linux-x64.tar.gz", "lmtui", "linux-x64-musl", "claude", "112", true, "antigravity"},
 		{"linux-arm64", true, "lmtui-linux-arm64.tar.gz", "lmtui", "linux-arm64", "claude", "113", true, "antigravity"},
 		{"darwin-amd64", false, "", "", "darwin-x64", "claude", "211", true, "antigravity"},
@@ -276,7 +276,7 @@ func TestDriverWatchdogFiresOnEndlessLoop(t *testing.T) {
 		OS:          "linux",
 		CPU:         "x64",
 		IdleTimeout: 100 * time.Millisecond,
-		OnTimeout: func(rule string, d time.Duration) {
+		OnAbort: func(rule, reason string) {
 			fired.Store(true)
 		},
 	})
@@ -314,5 +314,43 @@ func TestDriverRefusesPublishWithoutChecksumAndHTTPSDowngrade(t *testing.T) {
 	}
 	if len(plans) != 1 || plans[0].Status != "error" || !strings.Contains(plans[0].Reason, "requires HTTPS") {
 		t.Fatalf("expected HTTPS downgrade error, got %+v", plans)
+	}
+}
+
+// testdata/hostile.dslb is compiled from hostile.lms next to it.
+func TestDriverRefusesHostileRules(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("testdata", "hostile.dslb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := fakePlanClient(t, http.NotFound)
+	for rule, want := range map[string]string{
+		"flood":      "more than 500 calls",
+		"reads":      "more than 50 addresses",
+		"outside":    "unsafe link target path",
+		"trailing":   "unsafe link target path",
+		"command":    "unsafe link command",
+		"name":       "names another program",
+		"nosum":      "without checksum",
+		"second":     "without checksum",
+		"success":    "nothing",
+		"unfinished": "without publish",
+		"late":       "after publish",
+		"version":    "invalid version",
+		"spec":       "NAME@VERSION",
+		"control":    "control characters",
+	} {
+		t.Run(rule, func(t *testing.T) {
+			plans, err := Plan(context.Background(), Options{Bytecode: b, OS: "linux", CPU: "x64", Filter: []string{rule}, HTTPClient: client})
+			if err != nil || len(plans) != 1 || plans[0].Status != "error" || !strings.Contains(plans[0].Reason, want) {
+				t.Fatalf("want an error with %q, got %+v %v", want, plans, err)
+			}
+		})
+	}
+	if _, err := Plan(context.Background(), Options{Bytecode: b, Filter: []string{"nosuch"}}); err == nil {
+		t.Fatal("unknown program accepted")
+	}
+	if _, err := Plan(context.Background(), Options{Bytecode: []byte{}}); err == nil {
+		t.Fatal("empty bytecode accepted")
 	}
 }

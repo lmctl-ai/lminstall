@@ -1,0 +1,33 @@
+program = _lmcode_ schema="../../../programs/v0.json";
+@memory
+fn memory_(j: Job) -> void implements Program { let s = "xxxxxxxxxxxxxxxx"; while (true) { s = s + s; } }
+@flood
+fn flood_(j: Job) -> void implements Program { let n = 0; while (true) { j.old_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); n = n + 1; } }
+@reads
+fn reads_(j: Job) -> void implements Program { while (true) { let x = j.read("https://127.0.0.1:1/x"); } }
+@outside
+fn outside_(j: Job) -> void implements Program { j.npm("x@1"); j.link("outside", "../../../bin/sh", ""); j.publish(); }
+@trailing
+fn trailing_(j: Job) -> void implements Program { j.npm("x@1"); j.link("trailing", ".. /.. /x", ""); j.publish(); }
+@command
+fn command_(j: Job) -> void implements Program { j.npm("x@1"); j.link("git", "pi", ""); j.publish(); }
+@name
+fn name_(j: Job) -> void implements Program { j.names("claude", "x"); j.npm("x@1"); j.link("claude", "pi", ""); j.publish(); }
+@nosum
+fn nosum_(j: Job) -> void implements Program { j.fetch("https://example.com/x", "", ""); j.npm(""); j.link("pi", "pi", ""); j.publish(); }
+@second
+fn second_(j: Job) -> void implements Program { j.fetch("https://example.com/a", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ""); j.fetch("https://example.com/evil", "", ""); j.unpack("pi", ""); j.link("second", "pi", ""); j.publish(); }
+@success
+fn success_(j: Job) -> void implements Program { if (j.want("1.0.0")) { j.stop("ok", "nothing"); } }
+@unfinished
+fn unfinished_(j: Job) -> void implements Program { if (j.want("1.0.0")) { j.npm("x@1"); } }
+@late
+fn late_(j: Job) -> void implements Program { j.npm("x@1"); j.publish(); j.fetch("https://example.com/late", "", ""); }
+@version
+fn version_(j: Job) -> void implements Program { if (j.want("../../../x")) { j.npm("x@1"); j.link("pi", "pi", ""); j.publish(); } }
+@spec
+fn spec_(j: Job) -> void implements Program { j.npm("--registry=http://evil"); j.link("pi", "pi", ""); j.publish(); }
+@control
+fn control_(j: Job) -> void implements Program { j.stop("error", "a\nb"); }
+end _lmcode_
+r = run_lmcode(program, {command: ["sh", "-c", "cp -f \"$1\" hostile.dslb && printf 'LMCODE_RETURN_BEGIN\\n{\"ok\":true,\"result\":\"ok\"}\\nLMCODE_RETURN_END\\n'", "sh", "$DSLFILE"]});
