@@ -125,6 +125,7 @@ func TestPlanAllFourProgramsAcrossSixSystems(t *testing.T) {
 				CPU:        cpu,
 				Libc:       libc,
 				HTTPClient: client,
+				Filter:     []string{"lmtui", "pi", "claude", "agy"},
 			})
 			if err != nil {
 				t.Fatal(err)

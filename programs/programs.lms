@@ -30,15 +30,22 @@ fn find_sha256sum(body: string, file: string) -> string {
   return found;
 }
 
-fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, link_mode: string) -> void {
+fn github_release_ext(j: Job, repo: string, file_prefix: string, file_suffix: string, sums_name: string, exe: string, cmd: string, link_mode: string) -> void {
   let env = json_parse(j.read("https://api.github.com/repos/" + repo + "/releases/latest"));
   let tag = "";
+  let file = "";
   let url = "";
   let digest = "";
   let proceed = true;
   if (env.get("ok").as_bool()) {
     let rel = json_parse(env.get("body").as_string());
     tag = rel.get("tag_name").as_string();
+    let ver = tag;
+    if (str_starts_with(ver, "v")) { ver = str_substr(ver, 1, str_len(ver) - 1); }
+    file = file_prefix + file_suffix;
+    if (str_contains(file, "{version}")) {
+      file = str_replace(file, "{version}", ver);
+    }
     if (!j.want(tag)) {
       proceed = false;
     } else {
@@ -55,7 +62,7 @@ fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, 
             digest = a.get("digest").as_string();
           }
         }
-        if (name == "SHA256SUMS") {
+        if (sums_name != "" && name == sums_name) {
           sums_url = a.get("browser_download_url").as_string();
         }
       }
@@ -69,7 +76,7 @@ fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, 
         } else {
           let h = find_sha256sum(read_text(j, sums_url), file);
           if (h == "") {
-            j.stop("error", "checksum not found in SHA256SUMS for " + file);
+            j.stop("error", "checksum not found in " + sums_name + " for " + file);
             proceed = false;
           } else {
             digest = "sha256:" + h;
@@ -89,18 +96,29 @@ fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, 
         proceed = false;
       } else {
         tag = str_substr(loc, idx + str_len(marker), str_len(loc) - idx - str_len(marker));
+        let ver = tag;
+        if (str_starts_with(ver, "v")) { ver = str_substr(ver, 1, str_len(ver) - 1); }
+        file = file_prefix + file_suffix;
+        if (str_contains(file, "{version}")) {
+          file = str_replace(file, "{version}", ver);
+        }
         if (!j.want(tag)) {
           proceed = false;
         } else {
           let base = "https://github.com/" + repo + "/releases/download/" + tag + "/";
           url = base + file;
-          let sums = read_text(j, base + "SHA256SUMS");
-          let h = find_sha256sum(sums, file);
-          if (h == "") {
-            j.stop("unavailable", "no build for this computer: " + file);
+          if (sums_name == "") {
+            j.stop("error", "release has no checksum asset for " + file);
             proceed = false;
           } else {
-            digest = "sha256:" + h;
+            let sums = read_text(j, base + sums_name);
+            let h = find_sha256sum(sums, file);
+            if (h == "") {
+              j.stop("unavailable", "no build for this computer: " + file);
+              proceed = false;
+            } else {
+              digest = "sha256:" + h;
+            }
           }
         }
       }
@@ -117,6 +135,139 @@ fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, 
   }
 }
 
+fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, link_mode: string) -> void {
+  github_release_ext(j, repo, file, "", "SHA256SUMS", exe, cmd, link_mode);
+}
+
+fn is_digits(s: string) -> bool {
+  let ok = str_len(s) > 0 && !str_contains(s, "+") && !str_contains(s, "-") && str_is_int(s);
+  return ok;
+}
+
+fn is_stable_v_tag(tag: string) -> bool {
+  let ok = false;
+  if (str_starts_with(tag, "v")) {
+    let rest = str_substr(tag, 1, str_len(tag) - 1);
+    let d1 = str_find(rest, ".");
+    if (d1 > 0) {
+      let a = str_substr(rest, 0, d1);
+      let rest2 = str_substr(rest, d1 + 1, str_len(rest) - d1 - 1);
+      let d2 = str_find(rest2, ".");
+      if (d2 > 0) {
+        let b = str_substr(rest2, 0, d2);
+        let c = str_substr(rest2, d2 + 1, str_len(rest2) - d2 - 1);
+        ok = is_digits(a) && is_digits(b) && is_digits(c);
+      }
+    }
+  }
+  return ok;
+}
+
+fn github_release_stable(j: Job, repo: string, file: string, sums_name: string, exe: string, cmd: string, link_mode: string) -> void {
+  let first = json_parse(j.read("https://api.github.com/repos/" + repo + "/releases/latest"));
+  let direct = first.get("status").as_int() == 403 || first.get("status").as_int() == 429;
+  if (first.get("ok").as_bool()) { direct = is_stable_v_tag(json_parse(first.get("body").as_string()).get("tag_name").as_string()); }
+  let endpoint = "https://api.github.com/repos/" + repo + "/releases?per_page=10";
+  if (direct) { endpoint = ""; }
+  let matched_tag = "";
+  let url = "";
+  let digest = "";
+  let sums_url = "";
+  let found_release = false;
+  let pages = 0;
+  while (endpoint != "" && !found_release && pages < 40) {
+    pages = pages + 1;
+    let env = json_parse(j.read(endpoint));
+    if (!env.get("ok").as_bool()) {
+      endpoint = "";
+    } else {
+      let arr = json_parse(env.get("body").as_string());
+      for (i in range(0, arr.len())) {
+        if (!found_release) {
+          let rel = arr.at(i);
+          let pre = false;
+          if (rel.has("prerelease") && rel.get("prerelease").kind() == "bool") {
+            pre = rel.get("prerelease").as_bool();
+          }
+          let draft = false;
+          if (rel.has("draft") && rel.get("draft").kind() == "bool") {
+            draft = rel.get("draft").as_bool();
+          }
+          let tag = rel.get("tag_name").as_string();
+          if (!pre && !draft && is_stable_v_tag(tag)) {
+            found_release = true;
+            matched_tag = tag;
+            let assets = rel.get("assets");
+            for (k in range(0, assets.len())) {
+              let a = assets.at(k);
+              let name = a.get("name").as_string();
+              if (name == file) {
+                url = a.get("browser_download_url").as_string();
+                if (a.has("digest") && a.get("digest").kind() == "string") {
+                  digest = a.get("digest").as_string();
+                }
+              }
+              if (sums_name != "" && name == sums_name) {
+                sums_url = a.get("browser_download_url").as_string();
+              }
+            }
+          }
+        }
+      }
+      if (!found_release && env.has("next") && env.get("next").kind() == "string") {
+        endpoint = env.get("next").as_string();
+      } else {
+        endpoint = "";
+      }
+    }
+  }
+  if (direct) {
+    github_release_ext(j, repo, file, "", sums_name, exe, cmd, link_mode);
+  } else if (!found_release) {
+    j.stop("error", "no matching release found for " + repo);
+  } else if (j.want(matched_tag)) {
+    if (url == "") {
+      j.stop("unavailable", "no build for this computer: " + file);
+    } else {
+      let ok = true;
+      if (digest == "") {
+        if (sums_url == "") {
+          j.stop("error", "release has no checksum for " + file);
+          ok = false;
+        } else {
+          let h = find_sha256sum(read_text(j, sums_url), file);
+          if (h == "") {
+            j.stop("error", "checksum not found in " + sums_name + " for " + file);
+            ok = false;
+          } else {
+            digest = "sha256:" + h;
+          }
+        }
+      }
+      if (ok) {
+        j.fetch(url, digest, "");
+        j.unpack(exe, "");
+        j.link(cmd, exe, link_mode);
+        j.publish();
+      }
+    }
+  }
+}
+
+fn npm_latest(j: Job, pkg: string, cmd: string) -> void {
+  let body = read_text(j, "https://registry.npmjs.org/" + pkg + "/latest");
+  if (body == "") {
+    j.stop("error", "cannot read npm metadata for " + pkg);
+  } else {
+    let v = json_parse(body).get("version").as_string();
+    if (j.want(v)) {
+      j.npm(pkg + "@" + v);
+      j.link(cmd, cmd, "");
+      j.publish();
+    }
+  }
+}
+
 @lmtui
 fn lmtui(j: Job) -> void implements Program {
   j.names("lmtui", "lmctl tool: terminal sessions");
@@ -130,18 +281,230 @@ fn lmtui(j: Job) -> void implements Program {
   github_release(j, "lmctl-ai/lmtui", "lmtui-" + j.os() + "-" + j.cpu() + ext, exe, "lmtui", "");
 }
 
+@guiauto
+fn guiauto(j: Job) -> void implements Program {
+  j.names("guiauto", "lmctl tool: GUI automation");
+  if (j.os() != "windows") {
+    j.stop("unavailable", "No official install recipe for " + j.os() + "; see https://github.com/lmctl-ai/guiauto-dist");
+  } else {
+    github_release(j, "lmctl-ai/guiauto-dist", "guiauto-windows-" + j.cpu() + ".zip", "guiauto.exe", "guiauto", "");
+  }
+}
+
 @pi
 fn pi(j: Job) -> void implements Program {
   j.names("pi", "coding agent");
-  let body = read_text(j, "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest");
+  npm_latest(j, "@earendil-works/pi-coding-agent", "pi");
+}
+
+@gemini
+fn gemini(j: Job) -> void implements Program {
+  j.names("gemini", "Gemini CLI");
+  npm_latest(j, "@google/gemini-cli", "gemini");
+}
+
+@dsh
+fn dsh(j: Job) -> void implements Program {
+  j.names("dsh", "DeepSeek Harness CLI");
+  npm_latest(j, "@deepseek-ai/dsh", "dsh");
+}
+
+@miniplayer
+fn miniplayer(j: Job) -> void implements Program {
+  j.names("miniplayer", "Miniplayer CLI");
+  let body = read_text(j, "https://raw.githubusercontent.com/lmctl-ai/miniplayer/HEAD/package.json");
   if (body == "") {
-    j.stop("error", "cannot read npm metadata for @earendil-works/pi-coding-agent");
+    j.stop("error", "cannot read miniplayer package.json");
   } else {
     let v = json_parse(body).get("version").as_string();
     if (j.want(v)) {
-      j.npm("@earendil-works/pi-coding-agent@" + v);
-      j.link("pi", "pi", "");
+      j.npm("git+https://github.com/lmctl-ai/miniplayer.git");
+      j.link("miniplayer", "miniplayer", "");
       j.publish();
+    }
+  }
+}
+
+@lmctl
+fn lmctl(j: Job) -> void implements Program {
+  j.names("lmctl", "lmctl CLI");
+  let env = json_parse(j.read("https://github.com/lmctl-ai/lmctl/releases/latest/download/latest.json"));
+  if (env.get("ok").as_bool()) {
+    let meta = json_parse(env.get("body").as_string());
+    let version = meta.get("version").as_string();
+    let file = meta.get("file").as_string();
+    let sha = meta.get("sha256").as_string();
+    let size = "";
+    if (meta.has("size") && meta.get("size").kind() == "int") {
+      size = meta.get("size").to_json();
+    }
+    if (!is_stable_v_tag("v" + version) || size == "" || size == "0" || !str_ends_with(file, ".tgz") || str_contains(file, "/") || str_contains(file, "..")) {
+      j.stop("error", "invalid lmctl release manifest");
+    } else if (j.want(version)) {
+      j.fetch("https://github.com/lmctl-ai/lmctl/releases/download/v" + version + "/" + file, "sha256:" + sha, size);
+      j.npm("");
+      j.link("lmctl", "lmctl", "");
+      j.publish();
+    }
+  } else {
+    let status = env.get("status").as_int();
+    if (status == 0 || status == 403 || status == 404 || status == 429 || status >= 500) {
+      npm_latest(j, "@lmctl-ai/lmctl", "lmctl");
+    } else {
+      j.stop("error", "cannot read the lmctl release manifest");
+    }
+  }
+}
+
+@copilot
+fn copilot(j: Job) -> void implements Program {
+  j.names("copilot", "GitHub Copilot CLI");
+  let file = "copilot-" + j.os() + "-" + j.cpu() + ".tar.gz";
+  let exe = "copilot";
+  if (j.os() == "windows") {
+    file = "copilot-win32-" + j.cpu() + ".zip";
+    exe = "copilot.exe";
+  }
+  github_release_ext(j, "github/copilot-cli", file, "", "SHA256SUMS.txt", exe, "copilot", "");
+}
+
+@opencode
+fn opencode(j: Job) -> void implements Program {
+  j.names("opencode", "OpenCode CLI");
+  let ext = ".tar.gz";
+  let exe = "opencode";
+  if (j.os() == "darwin") {
+    ext = ".zip";
+  } else if (j.os() == "windows") {
+    ext = ".zip";
+    exe = "opencode.exe";
+  }
+  github_release_ext(j, "anomalyco/opencode", "opencode-" + j.os() + "-" + j.cpu(), ext, "", exe, "opencode", "");
+}
+
+@qwen
+fn qwen(j: Job) -> void implements Program {
+  j.names("qwen", "Qwen Code CLI");
+  let file = "qwen-code-" + j.os() + "-" + j.cpu() + ".tar.gz";
+  let exe = "qwen";
+  let mode = "exec";
+  if (j.os() == "windows") {
+    file = "qwen-code-win-" + j.cpu() + ".zip";
+    exe = "qwen.cmd";
+    mode = "";
+  }
+  github_release_stable(j, "QwenLM/qwen-code", file, "SHA256SUMS", exe, "qwen", mode);
+}
+
+@lmplayer
+fn lmplayer(j: Job) -> void implements Program {
+  j.names("lmplayer", "lmplayer CLI");
+  let ext = ".tar.gz";
+  let exe = "lmplayer";
+  if (j.os() == "windows") {
+    ext = ".zip";
+    exe = "lmplayer.exe";
+  }
+  github_release_ext(j, "lmctl-ai/lmplayer", "lmplayer-{version}-" + j.os() + "-" + j.cpu(), ext, "SHA256SUMS", exe, "lmplayer", "");
+}
+
+@kimifix
+fn kimifix(j: Job) -> void implements Program {
+  j.names("kimifix", "Kimi Code CLI (fixed fork)");
+  if (j.os() == "windows") {
+    j.stop("unavailable", "No official install recipe for windows; see https://github.com/lmctl-ai/kimi-code");
+  } else {
+    github_release(j, "lmctl-ai/kimi-code", "kimi-code-" + j.os() + "-" + j.cpu() + ".tar.gz", "kimi", "kimifix", "");
+  }
+}
+
+@kimi
+fn kimi(j: Job) -> void implements Program {
+  j.names("kimi", "Kimi Code CLI");
+  if (j.os() == "linux" && j.libc() == "musl") {
+    j.stop("unavailable", "Kimi native builds do not support musl; official alternative: npm install -g @moonshot-ai/kimi-code");
+  } else {
+    let base = "https://code.kimi.com/kimi-code";
+    let version = str_trim(read_text(j, base + "/latest"));
+    if (version == "") {
+      j.stop("error", "cannot read Kimi latest version");
+    } else if (j.want(version)) {
+      let mbody = read_text(j, base + "/binaries/" + version + "/manifest.json");
+      if (mbody == "") {
+        j.stop("error", "cannot read Kimi manifest for " + version);
+      } else {
+        let os_name = j.os();
+        let exe = "kimi";
+        if (os_name == "windows") {
+          os_name = "win32";
+          exe = "kimi.exe";
+        }
+        let target = os_name + "-" + j.cpu();
+        let manifest = json_parse(mbody);
+        let platforms = manifest.get("platforms");
+        if (manifest.get("version").as_string() != version) {
+          j.stop("error", "Kimi manifest is for another version than " + version);
+        } else if (!platforms.has(target)) {
+          j.stop("unavailable", "no Kimi build for " + target);
+        } else {
+          let asset = platforms.get(target);
+          let filename = asset.get("filename").as_string();
+          let checksum = asset.get("checksum").as_string();
+          j.fetch(base + "/binaries/" + version + "/" + filename, "sha256:" + checksum, "");
+          j.unpack(exe, "");
+          j.link("kimi", exe, "");
+          j.publish();
+        }
+      }
+    }
+  }
+}
+
+@muse
+fn muse(j: Job) -> void implements Program {
+  j.names("muse", "Muse Code CLI");
+  let cbody = read_text(j, "https://api.meta.ai/muse-code/channels/muse-stable");
+  if (cbody == "") {
+    j.stop("error", "cannot read Muse channel manifest");
+  } else {
+    let ch = json_parse(cbody);
+    let version = ch.get("version").as_string();
+    let murl = ch.get("manifest_url").as_string();
+    if (j.want(version)) {
+      let rbody = read_text(j, murl);
+      if (rbody == "") {
+        j.stop("error", "cannot read Muse release manifest");
+      } else {
+        let arch = "x86";
+        if (j.cpu() == "arm64") { arch = "aarch64"; }
+        let os_name = j.os();
+        let exe = "muse";
+        if (os_name == "darwin") {
+          os_name = "macos";
+        } else if (os_name == "windows") {
+          exe = "muse.exe";
+        }
+        let key = arch + "_" + os_name;
+        let release = json_parse(rbody);
+        let artifacts = release.get("artifacts");
+        if (ch.get("channel").as_string() != "muse-stable" || release.get("version").as_string() != version || release.get("checksum_algorithm").as_string() != "sha256") {
+          j.stop("error", "invalid Muse release manifest for " + version);
+        } else if (!artifacts.has(key)) {
+          j.stop("unavailable", "no Muse build for " + key);
+        } else {
+          let asset = artifacts.get(key);
+          let url = asset.get("url").as_string();
+          let checksum = asset.get("checksum").as_string();
+          let size = "";
+          if (asset.has("size") && asset.get("size").kind() == "int") {
+            size = asset.get("size").to_json();
+          }
+          j.fetch(url, "sha256:" + checksum, size);
+          j.unpack(exe, "");
+          j.link("muse", exe, "");
+          j.publish();
+        }
+      }
     }
   }
 }
@@ -213,6 +576,12 @@ fn agy(j: Job) -> void implements Program {
       j.publish();
     }
   }
+}
+
+@claudemock
+fn claudemock(j: Job) -> void implements Program {
+  j.names("claudemock", "Built-in lmctl mock fixture");
+  j.stop("unavailable", "ClaudeMock is a built-in lmctl test fixture, not a separately distributed CLI. Enable LMCTL_ENABLE_MOCK_PROVIDER=1 in lmctl; there is no standalone --version to install.");
 }
 
 end _lmcode_

@@ -268,23 +268,27 @@ func (c *npmClient) installReleaseTarballRoot(ctx context.Context, plan *npmPlan
 		return nil, err
 	}
 	defer os.Remove(file)
+	return c.extractTarballRoot(plan, tmp, file, expectedName, meta.Version, meta.File)
+}
+
+func (c *npmClient) extractTarballRoot(plan *npmPlan, tmp, file, expectedName, expectedVersion, label string) (*npmNode, error) {
 	stage := filepath.Join(tmp, "release-pkg")
 	if err := extractNPMTarball(file, stage); err != nil {
 		return nil, err
 	}
 	b, err := os.ReadFile(filepath.Join(stage, "package.json"))
 	if err != nil {
-		return nil, fmt.Errorf("release tarball %s has no package.json: %w", meta.File, err)
+		return nil, fmt.Errorf("release tarball %s has no package.json: %w", label, err)
 	}
 	var v npmVersion
 	if err = json.Unmarshal(b, &v); err != nil {
-		return nil, fmt.Errorf("invalid package.json in %s: %w", meta.File, err)
+		return nil, fmt.Errorf("invalid package.json in %s: %w", label, err)
 	}
-	if !packageName.MatchString(v.Name) || v.Name != expectedName {
+	if !packageName.MatchString(v.Name) || (expectedName != "" && v.Name != expectedName) {
 		return nil, fmt.Errorf("release tarball package mismatch: expected %q, got %q", expectedName, v.Name)
 	}
-	if v.Version != meta.Version {
-		return nil, fmt.Errorf("release tarball version mismatch: manifest %s, package.json %s", meta.Version, v.Version)
+	if expectedVersion != "" && v.Version != expectedVersion {
+		return nil, fmt.Errorf("release tarball version mismatch: manifest %s, package.json %s", expectedVersion, v.Version)
 	}
 	if !c.platformOK(&v) {
 		return nil, fmt.Errorf("%s@%s does not support %s-%s", v.Name, v.Version, c.goos, c.goarch)
@@ -304,6 +308,70 @@ func (c *npmClient) installReleaseTarballRoot(ctx context.Context, plan *npmPlan
 	n := &npmNode{name: v.Name, ver: &v, dir: dir}
 	plan.nodes[dir] = n
 	return n, nil
+}
+
+// installLocalTarball installs a pre-verified local package tarball into prefix
+// and resolves its dependencies from npm.
+func (c *npmClient) installLocalTarball(ctx context.Context, prefix, file, expectedName, expectedVersion, goos string) (*npmNode, error) {
+	nodeModules := filepath.Join(prefix, "lib", "node_modules")
+	if goos == "windows" {
+		nodeModules = filepath.Join(prefix, "node_modules")
+	}
+	if err := os.MkdirAll(nodeModules, 0o755); err != nil {
+		return nil, err
+	}
+	plan := &npmPlan{root: nodeModules, nodes: map[string]*npmNode{}}
+	tmp, err := os.MkdirTemp(prefix, "downloads-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	root, err := c.extractTarballRoot(plan, tmp, file, expectedName, expectedVersion, filepath.Base(file))
+	if err != nil {
+		return nil, err
+	}
+	plan.order = append(plan.order, root)
+	plan.topLevel = root
+	frontier := []*npmNode{root}
+	for len(frontier) > 0 {
+		var requests []npmRequest
+		var names []string
+		for _, n := range frontier {
+			for _, r := range collectRequests(n) {
+				requests = append(requests, r)
+				real, _, err := parseDependencySpec(r.spec)
+				if err == nil {
+					if real == "" {
+						real = r.name
+					}
+					names = append(names, real)
+				}
+			}
+		}
+		sort.Strings(names)
+		var unique []string
+		for i, n := range names {
+			if (i == 0 || n != names[i-1]) && packageName.MatchString(n) {
+				unique = append(unique, n)
+			}
+		}
+		_ = c.fetchPackages(ctx, unique)
+		frontier = nil
+		for _, req := range requests {
+			child, err := c.resolveRequest(ctx, plan, req, tmp)
+			if err != nil {
+				if req.optional || req.peer {
+					fmt.Fprintf(c.log, "lminstall: skipping optional %s: %v\n", req.name, err)
+					continue
+				}
+				return nil, fmt.Errorf("%s: %w", req.name, err)
+			}
+			if child != nil {
+				frontier = append(frontier, child)
+			}
+		}
+	}
+	return root, nil
 }
 
 type npmVersion struct {
