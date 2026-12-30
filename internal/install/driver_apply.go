@@ -606,6 +606,47 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 	if m.Arch != "amd64" && m.Arch != "arm64" {
 		return res, fmt.Errorf("unsupported architecture %s", m.Arch)
 	}
+	bytecode := opts.Bytecode
+	if bytecode == nil {
+		loaded, loadErr := driver.LoadRules(ctx, driver.StoreOptions{
+			ManifestURL: opts.RulesURL,
+			CacheDir:    filepath.Join(m.Root, "rules"),
+			HTTPClient:  opts.HTTPClient,
+			OnAbort: func(reason string) {
+				fmt.Fprintf(os.Stderr, "lminstall: %s; aborting\n", reason)
+				os.Exit(1)
+			},
+		})
+		if loadErr != nil {
+			return res, loadErr
+		}
+		if loaded.Notice != "" && m.Log != nil {
+			fmt.Fprintf(m.Log, "lminstall: %s\n", loaded.Notice)
+		}
+		bytecode = loaded.Bytecode
+	}
+	// Resolve old_name aliases (e.g. tuiauto -> lmtui), except when
+	// uninstalling an existing legacy directory of the old name.
+	if aliases, aerr := driver.RuleAliases(bytecode, nil, func(reason string) {
+		fmt.Fprintf(os.Stderr, "lminstall: %s; aborting\n", reason)
+		os.Exit(1)
+	}); aerr == nil {
+		if canonical, ok := aliases[id]; ok {
+			keepLegacy := false
+			if op == "uninstall" {
+				if _, statErr := os.Lstat(m.dir(id)); statErr == nil {
+					keepLegacy = true
+				}
+			}
+			if !keepLegacy {
+				id = strings.ToLower(canonical)
+				res.Provider = id
+			}
+		}
+	}
+	if !ruleProgram.MatchString(id) {
+		return res, fmt.Errorf("invalid program name %q", id)
+	}
 	if err := os.MkdirAll(filepath.Join(m.Root, "locks"), 0o700); err != nil {
 		return res, err
 	}
@@ -676,23 +717,6 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 		if err = os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
 			return res, err
 		}
-	}
-
-	bytecode := opts.Bytecode
-	if bytecode == nil {
-		loaded, loadErr := driver.LoadRules(ctx, driver.StoreOptions{
-			ManifestURL: opts.RulesURL,
-			CacheDir:    filepath.Join(m.Root, "rules"),
-			HTTPClient:  opts.HTTPClient,
-			OnAbort:     func(reason string) { abort(func() {}, reason) },
-		})
-		if loadErr != nil {
-			return res, loadErr
-		}
-		if loaded.Notice != "" && m.Log != nil {
-			fmt.Fprintf(m.Log, "lminstall: %s\n", loaded.Notice)
-		}
-		bytecode = loaded.Bytecode
 	}
 
 	cpu := m.Arch

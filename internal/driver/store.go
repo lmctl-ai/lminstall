@@ -85,31 +85,52 @@ func validateRulesManifest(m RulesManifest) error {
 // validateRulesBytecode loads the bytecode against schema and confirms every
 // rule reports its own name without performing network or disk operations.
 func validateRulesBytecode(bytecode, schema []byte, onAbort func(reason string)) error {
-	done := make(chan error, 1)
+	_, err := RuleAliases(bytecode, schema, onAbort)
+	return err
+}
+
+// RuleAliases validates bytecode under the same timeout and heap limits as
+// LoadRules and returns a map of lowercased old_name -> canonical rule name.
+func RuleAliases(bytecode, schema []byte, onAbort ...func(reason string)) (map[string]string, error) {
+	if len(schema) == 0 {
+		schema = programs.SchemaV0
+	}
+	abortFn := func(string) {}
+	if len(onAbort) > 0 && onAbort[0] != nil {
+		abortFn = onAbort[0]
+	}
+	type res struct {
+		aliases map[string]string
+		err     error
+	}
+	done := make(chan res, 1)
 	limit := heapBytes() + maxRuleHeapBytes
-	go func() { done <- checkRules(bytecode, schema) }()
+	go func() {
+		a, e := checkRulesWithAliases(bytecode, schema)
+		done <- res{aliases: a, err: e}
+	}()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	deadline := time.After(rulesCheckTimeout)
 	for {
 		select {
-		case err := <-done:
-			return err
+		case r := <-done:
+			return r.aliases, r.err
 		case <-deadline:
-			return fmt.Errorf("check took longer than %s", rulesCheckTimeout)
+			return nil, fmt.Errorf("check took longer than %s", rulesCheckTimeout)
 		case <-tick.C:
 			if heapBytes() > limit {
 				reason := fmt.Sprintf("used more than %d MiB while checked", maxRuleHeapBytes>>20)
-				onAbort(reason)
-				return errors.New(reason)
+				abortFn(reason)
+				return nil, errors.New(reason)
 			}
 		}
 	}
 }
 
-func checkRules(bytecode, schema []byte) error {
+func checkRulesWithAliases(bytecode, schema []byte) (map[string]string, error) {
 	if len(bytecode) == 0 {
-		return errors.New("empty rules bytecode")
+		return nil, errors.New("empty rules bytecode")
 	}
 	reg := lm.NewRegistryWithoutStd()
 	arena := lm.NewCollections()
@@ -120,12 +141,13 @@ func checkRules(bytecode, schema []byte) error {
 		lm.RegisterJSON(reg, arena),
 	} {
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	type probe struct {
-		rule string
-		name string
+		rule     string
+		name     string
+		oldNames []string
 	}
 	regMethod := func(name string, n int, ret string, fn func(*probe, []lm.Value) (lm.Value, error)) error {
 		params := make([]string, n)
@@ -136,73 +158,75 @@ func checkRules(bytecode, schema []byte) error {
 			return fn(self.(*probe), args)
 		})
 	}
+	stopProbe := func(p *probe, _ []lm.Value) (lm.Value, error) {
+		if p.name == "" {
+			return lm.None(), lm.NewHostError("rule did not call names first")
+		}
+		return lm.None(), errNamesChecked
+	}
 	for _, err := range []error{
 		regMethod("names", 2, "void", func(p *probe, a []lm.Value) (lm.Value, error) {
 			if a[0].Str == "" || !strings.EqualFold(a[0].Str, p.rule) {
 				return lm.None(), lm.NewHostError("rule " + p.rule + " names another program: " + a[0].Str)
 			}
 			p.name = a[0].Str
-			return lm.None(), errNamesChecked
+			return lm.None(), nil
 		}),
-		regMethod("old_name", 1, "void", func(*probe, []lm.Value) (lm.Value, error) { return lm.None(), nil }),
+		regMethod("old_name", 1, "void", func(p *probe, a []lm.Value) (lm.Value, error) {
+			if p.name == "" {
+				return lm.None(), lm.NewHostError("rule did not call names first")
+			}
+			if a[0].Str != "" {
+				p.oldNames = append(p.oldNames, a[0].Str)
+			}
+			return lm.None(), nil
+		}),
 		regMethod("os", 0, "string", func(*probe, []lm.Value) (lm.Value, error) { return lm.String("linux"), nil }),
 		regMethod("cpu", 0, "string", func(*probe, []lm.Value) (lm.Value, error) { return lm.String("x64"), nil }),
 		regMethod("libc", 0, "string", func(*probe, []lm.Value) (lm.Value, error) { return lm.String("glibc"), nil }),
 		regMethod("asked", 0, "string", func(*probe, []lm.Value) (lm.Value, error) { return lm.String(""), nil }),
-		regMethod("read", 1, "string", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("want", 1, "bool", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("fetch", 3, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("unpack", 2, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("npm", 1, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("link", 3, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("publish", 0, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
-		regMethod("stop", 2, "void", func(*probe, []lm.Value) (lm.Value, error) {
-			return lm.None(), lm.NewHostError("rule did not call names first")
-		}),
+		regMethod("read", 1, "string", stopProbe),
+		regMethod("want", 1, "bool", stopProbe),
+		regMethod("fetch", 3, "void", stopProbe),
+		regMethod("unpack", 2, "void", stopProbe),
+		regMethod("npm", 1, "void", stopProbe),
+		regMethod("link", 3, "void", stopProbe),
+		regMethod("publish", 0, "void", stopProbe),
+		regMethod("stop", 2, "void", stopProbe),
 	} {
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 	prog, err := lm.Load(bytecode, schema, reg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entries := prog.Entries()
 	if len(entries) == 0 {
-		return errors.New("rules bytecode contains no programs")
+		return nil, errors.New("rules bytecode contains no programs")
 	}
 	seen := map[string]bool{}
+	aliases := map[string]string{}
 	for i, e := range entries {
 		key := strings.ToLower(e.Annotation)
 		if seen[key] {
-			return fmt.Errorf("duplicate rule %s", e.Annotation)
+			return nil, fmt.Errorf("duplicate rule %s", e.Annotation)
 		}
 		seen[key] = true
 		p := &probe{rule: e.Annotation}
 		_, err := prog.Call(i, lm.NewContext(), reg, []lm.Value{lm.Object("Job", p)})
 		if p.name == "" {
 			if err != nil {
-				return fmt.Errorf("rule %s failed validation: %w", e.Annotation, err)
+				return nil, fmt.Errorf("rule %s failed validation: %w", e.Annotation, err)
 			}
-			return fmt.Errorf("rule %s did not declare names", e.Annotation)
+			return nil, fmt.Errorf("rule %s did not declare names", e.Annotation)
+		}
+		for _, old := range p.oldNames {
+			aliases[strings.ToLower(old)] = e.Annotation
 		}
 	}
-	return nil
+	return aliases, nil
 }
 
 func readCachedRules(cacheDir string, schema []byte, onAbort func(string)) (RulesManifest, []byte, error) {

@@ -364,6 +364,51 @@ func TestApplyRuleQwenExecLauncherAndGuiautoWindowsOnly(t *testing.T) {
 	}
 }
 
+func TestApplyRuleTuiautoResolvesToLMTui(t *testing.T) {
+	payload := tarGzBytes(t, "lmtui", []byte("lmtui-bin"))
+	sum := sha256.Sum256(payload)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/lmctl-ai/lmtui/releases/latest":
+			json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.2.8",
+				"assets": []map[string]any{
+					{"name": "lmtui-linux-x64.tar.gz", "digest": digest, "browser_download_url": "https://github.com/lmctl-ai/lmtui/releases/download/v0.2.8/lmtui-linux-x64.tar.gz"},
+				},
+			})
+		case "/lmctl-ai/lmtui/releases/download/v0.2.8/lmtui-linux-x64.tar.gz":
+			w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	hc := routeAllToServer(t, srv)
+
+	m, f := fixture(t)
+	m.OS = "linux"
+	f.output = "lmtui 0.2.8\n"
+	res, err := m.ApplyRule(context.Background(), "install", "tuiauto", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+	if err != nil || res.State != "installed" || res.Provider != "lmtui" {
+		t.Fatalf("expected tuiauto to install lmtui, got %+v %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(m.dir("lmtui"), "receipt.json")); err != nil {
+		t.Fatalf("expected receipt under lmtui: %v", err)
+	}
+	// Legacy tuiauto directory is still removable by its own name.
+	legacyDir := m.dir("tuiauto")
+	os.MkdirAll(legacyDir, 0o700)
+	os.WriteFile(filepath.Join(legacyDir, ".lminstall-owner"), []byte("tuiauto\n"), 0o600)
+	if _, err := m.ApplyRule(context.Background(), "uninstall", "tuiauto", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc}); err != nil {
+		t.Fatalf("legacy tuiauto uninstall failed: %v", err)
+	}
+	if _, err := os.Stat(legacyDir); !os.IsNotExist(err) {
+		t.Fatalf("legacy tuiauto dir still exists: %v", err)
+	}
+}
+
 // The two sources of lmctl can disagree on "latest", and a release archive can
 // hold another version than its manifest says.
 func TestApplyRuleLMCTLNeverDowngradesAndChecksTheArchiveVersion(t *testing.T) {

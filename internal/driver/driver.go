@@ -583,9 +583,36 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 		}
 		known[name] = true
 	}
-	for name := range wanted {
-		if !known[name] {
-			return nil, fmt.Errorf("no rule for %s", name)
+	if len(wanted) > 0 {
+		missing := false
+		for name := range wanted {
+			if !known[name] {
+				missing = true
+				break
+			}
+		}
+		if missing {
+			var aliases map[string]string
+			// Only scan the embedded catalog for old_name aliases automatically;
+			// arbitrary unvalidated bytecode may contain hostile rules.
+			if opts.Bytecode == nil {
+				var aerr error
+				aliases, aerr = RuleAliases(bytecode, schema, func(reason string) { onAbort("aliases", reason) })
+				if aerr != nil {
+					return nil, aerr
+				}
+			}
+			resolved := map[string]bool{}
+			for name := range wanted {
+				if known[name] {
+					resolved[name] = true
+				} else if target, ok := aliases[name]; ok && known[strings.ToLower(target)] {
+					resolved[strings.ToLower(target)] = true
+				} else {
+					return nil, fmt.Errorf("no rule for %s", name)
+				}
+			}
+			wanted = resolved
 		}
 	}
 
