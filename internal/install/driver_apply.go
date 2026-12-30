@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,8 @@ type RuleOptions struct {
 	HTTPClient *http.Client
 	Asked      string
 }
+
+var ruleProgram = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 type ruleHooks struct {
 	ctx        context.Context
@@ -63,6 +66,9 @@ func (h *ruleHooks) Cleanup() {
 }
 
 func (h *ruleHooks) Fetch(rawURL, digest string, size int64) error {
+	if h.stage != "" {
+		return errors.New("a rule can fetch one file")
+	}
 	stage, err := os.MkdirTemp(h.dir, "payload-stage-")
 	if err != nil {
 		return err
@@ -182,6 +188,9 @@ func (h *ruleHooks) Unpack(entry, digest string) error {
 }
 
 func (h *ruleHooks) NPM(spec string) error {
+	if h.npmStage != "" {
+		return errors.New("a rule can install one npm package")
+	}
 	stage, err := os.MkdirTemp(h.dir, "npm-stage-")
 	if err != nil {
 		return err
@@ -238,10 +247,7 @@ func (h *ruleHooks) Publish(version string) error {
 			return err
 		}
 		final := filepath.Join(h.dir, "npm")
-		if err = os.RemoveAll(final); err != nil {
-			return err
-		}
-		if err = os.Rename(h.npmStage, final); err != nil {
+		if err = replaceDir(h.npmStage, final); err != nil {
 			return err
 		}
 		h.npmStage = ""
@@ -276,6 +282,28 @@ func (h *ruleHooks) Publish(version string) error {
 	return h.writeReceipt(p)
 }
 
+// replaceDir puts stage at final. The previous directory is only removed after
+// that, so a failure keeps it and a crash can lose it only between two renames.
+func replaceDir(stage, final string) error {
+	old := stage + "-old"
+	moved := false
+	if err := os.Rename(final, old); err == nil {
+		moved = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(stage, final); err != nil {
+		if moved {
+			err = errors.Join(err, os.Rename(old, final))
+		}
+		return err
+	}
+	if moved {
+		os.RemoveAll(old) // what a running program still holds goes with the next run
+	}
+	return nil
+}
+
 func (h *ruleHooks) writeReceipt(p Provider) error {
 	rec := receipt{
 		Provider: h.id,
@@ -298,13 +326,60 @@ func (h *ruleHooks) writeReceipt(p Provider) error {
 	return nil
 }
 
-// ApplyRule installs or upgrades one provider using the thin bytecode driver.
+// RuleStatus reports a program installed from a rule, from its receipt alone:
+// a program that only the rules know has no catalog entry.
+func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
+	id = strings.ToLower(id)
+	res := Result{Provider: id, State: "absent"}
+	if !ruleProgram.MatchString(id) {
+		return res, fmt.Errorf("invalid program name %q", id)
+	}
+	dir := m.dir(id)
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return res, nil
+	}
+	if err := owned(dir, id); err != nil {
+		res.State, res.Reason = "unmanaged", err.Error()
+		return res, nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "receipt.json"))
+	var rec receipt
+	if err != nil || json.Unmarshal(b, &rec) != nil || rec.Provider != id {
+		res.State, res.Reason = "incomplete", "installation has not finished; run lminstall install "+id
+		return res, nil
+	}
+	res.Channel = rec.Channel
+	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir}
+	p := Provider{ID: id, Binary: id, Recipes: map[string]Recipe{m.OS: r}}
+	if existing, err := m.Manifest.Provider(id); err == nil {
+		p.LaunchConfig, res.Source = existing.LaunchConfig, existing.Source
+	}
+	version, err := m.verify(ctx, p, r, rec.Bin)
+	if err == nil && usesLauncher(r.Channel) {
+		err = m.checkLauncher(p, rec.Bin)
+	} else if err == nil && r.Channel == "npm" && m.OS == "windows" {
+		err = m.checkNPMLauncher(p, rec.Bin)
+	}
+	if err != nil {
+		res.State, res.Reason = "broken", err.Error()
+		return res, nil
+	}
+	res.State, res.Version = "installed", version
+	res.Binary, _ = relative(dir, rec.Bin)
+	res.BinDir, _ = relative(dir, rec.BinDir)
+	return res, nil
+}
+
+// ApplyRule installs, upgrades or uninstalls one provider using the thin bytecode driver.
 // Existing Manager.Apply remains the default unless explicitly opted in.
 func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions) (Result, error) {
 	id = strings.ToLower(id)
 	res := Result{Provider: id, State: "absent"}
-	if op != "install" && op != "upgrade" {
-		return res, fmt.Errorf("rule mode supports install or upgrade, got %q", op)
+	if op != "install" && op != "upgrade" && op != "uninstall" {
+		return res, fmt.Errorf("rule mode supports install, upgrade or uninstall, got %q", op)
+	}
+	if !ruleProgram.MatchString(id) {
+		return res, fmt.Errorf("invalid program name %q", id)
 	}
 	if m.Arch != "amd64" && m.Arch != "arm64" {
 		return res, fmt.Errorf("unsupported architecture %s", m.Arch)
@@ -320,15 +395,26 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 	info, _ := f.Stat()
 	fmt.Fprintln(f, strconv.Itoa(os.Getpid()))
 	f.Close()
-	defer func() {
+	unlock := func() {
 		if now, e := os.Stat(lock); e == nil && os.SameFile(info, now) {
 			os.Remove(lock)
 		}
-	}()
+	}
+	defer unlock()
+	// The process ends inside a rule that cannot be stopped: free what it holds.
+	abort := func(cleanup func(), reason string) {
+		cleanup()
+		unlock()
+		fmt.Fprintf(os.Stderr, "lminstall: %s; aborting\n", reason)
+		os.Exit(1)
+	}
 
 	dir := m.dir(id)
 	_, err = os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
+		if op == "uninstall" {
+			return res, nil
+		}
 		if err = os.MkdirAll(dir, 0o700); err != nil {
 			return res, err
 		}
@@ -341,6 +427,28 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 		return res, err
 	}
 
+	if op == "uninstall" {
+		if err = removeOwned(dir, id, removeManaged); err != nil {
+			res.State, res.Reason = "incomplete", err.Error()
+		}
+		return res, err
+	}
+	if op == "install" {
+		if current, e := m.RuleStatus(ctx, id); e == nil && current.State == "installed" {
+			return current, nil
+		}
+	}
+	// Left by a run that was killed; nothing refers to these.
+	if stale, e := filepath.Glob(filepath.Join(dir, "npm-stage-*")); e == nil {
+		for _, name := range stale {
+			// Killed between the two renames: put the previous installation back.
+			if strings.HasSuffix(name, "-old") && os.Rename(name, filepath.Join(dir, "npm")) == nil {
+				continue
+			}
+			os.RemoveAll(name)
+		}
+	}
+
 	for _, sub := range []string{"bin", "home"} {
 		if err = os.MkdirAll(filepath.Join(dir, sub), 0o700); err != nil {
 			return res, err
@@ -348,11 +456,12 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 	}
 
 	bytecode := opts.Bytecode
-	if len(bytecode) == 0 {
+	if bytecode == nil {
 		loaded, loadErr := driver.LoadRules(ctx, driver.StoreOptions{
 			ManifestURL: opts.RulesURL,
 			CacheDir:    filepath.Join(m.Root, "rules"),
 			HTTPClient:  opts.HTTPClient,
+			OnAbort:     func(reason string) { abort(func() {}, reason) },
 		})
 		if loadErr != nil {
 			return res, loadErr
@@ -391,6 +500,7 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 		HTTPClient: httpClient,
 		Filter:     []string{id},
 		Hooks:      hooks,
+		OnAbort:    func(rule, reason string) { abort(hooks.Cleanup, "rule "+rule+" "+reason) },
 	})
 	if err != nil {
 		res.State = "incomplete"

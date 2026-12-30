@@ -109,6 +109,7 @@ type job struct {
 	touch      func()
 	timedOut   *atomic.Bool
 	hooks      ExecHooks
+	busy       atomic.Bool // a real download or installation runs
 	plan       ProgramPlan
 	verified   bool
 	unverified bool // fetched data without a checksum yet
@@ -229,6 +230,23 @@ func (j *job) admit(op string, args []lm.Value) error {
 				return fmt.Errorf("%s: argument has control characters", op)
 			}
 		}
+	}
+	return nil
+}
+
+// real runs one side effect. It has its own limits (no data for a while fails),
+// so the limits of the rule itself do not count while it runs.
+func (j *job) real(fn func(ExecHooks) error) error {
+	if j.hooks == nil {
+		return nil
+	}
+	j.busy.Store(true)
+	defer func() {
+		j.touch()
+		j.busy.Store(false)
+	}()
+	if err := fn(j.hooks); err != nil {
+		return lm.NewHostError(err.Error())
 	}
 	return nil
 }
@@ -390,10 +408,8 @@ func (j *job) bind(r *lm.Registry) error {
 				}
 				parsedSize = sz
 			}
-			if cur.hooks != nil {
-				if err := cur.hooks.Fetch(rawURL, digest, parsedSize); err != nil {
-					return lm.None(), lm.NewHostError(err.Error())
-				}
+			if err := cur.real(func(h ExecHooks) error { return h.Fetch(rawURL, digest, parsedSize) }); err != nil {
+				return lm.None(), err
 			}
 			cur.fetched = true
 			cur.record("fetch", rawURL, digest, sizeStr)
@@ -410,10 +426,8 @@ func (j *job) bind(r *lm.Registry) error {
 				}
 				cur.verified, cur.unverified = cur.fetched, false
 			}
-			if cur.hooks != nil {
-				if err := cur.hooks.Unpack(entry, digest); err != nil {
-					return lm.None(), lm.NewHostError(err.Error())
-				}
+			if err := cur.real(func(h ExecHooks) error { return h.Unpack(entry, digest) }); err != nil {
+				return lm.None(), err
 			}
 			cur.record("unpack", entry, digest)
 			return lm.None(), nil
@@ -429,10 +443,8 @@ func (j *job) bind(r *lm.Registry) error {
 			if spec != "" && !npmSpec.MatchString(spec) {
 				return lm.None(), lm.NewHostError("npm requires NAME@VERSION: " + spec)
 			}
-			if cur.hooks != nil {
-				if err := cur.hooks.NPM(spec); err != nil {
-					return lm.None(), lm.NewHostError(err.Error())
-				}
+			if err := cur.real(func(h ExecHooks) error { return h.NPM(spec) }); err != nil {
+				return lm.None(), err
 			}
 			cur.usedNPM = cur.usedNPM || spec != ""
 			cur.record("npm", spec)
@@ -449,10 +461,8 @@ func (j *job) bind(r *lm.Registry) error {
 			if mode != "" && mode != "symlink" && mode != "exec" {
 				return lm.None(), lm.NewHostError("invalid link mode: " + mode)
 			}
-			if cur.hooks != nil {
-				if err := cur.hooks.Link(cmd, file, mode); err != nil {
-					return lm.None(), lm.NewHostError(err.Error())
-				}
+			if err := cur.real(func(h ExecHooks) error { return h.Link(cmd, file, mode) }); err != nil {
+				return lm.None(), err
 			}
 			cur.record("link", cmd, file, mode)
 			return lm.None(), nil
@@ -461,10 +471,8 @@ func (j *job) bind(r *lm.Registry) error {
 			if cur.unverified || (!cur.verified && !cur.usedNPM) {
 				return lm.None(), lm.NewHostError("refusing to publish without checksum verification")
 			}
-			if cur.hooks != nil {
-				if err := cur.hooks.Publish(cur.plan.Version); err != nil {
-					return lm.None(), lm.NewHostError(err.Error())
-				}
+			if err := cur.real(func(h ExecHooks) error { return h.Publish(cur.plan.Version) }); err != nil {
+				return lm.None(), err
 			}
 			cur.published = true
 			cur.record("publish")
@@ -624,6 +632,10 @@ func Plan(ctx context.Context, opts Options) ([]ProgramPlan, error) {
 			case callErr = <-done:
 				break waitLoop
 			case <-ticker.C:
+				if j.busy.Load() {
+					heapLimit = heapBytes() + maxRuleHeapBytes
+					continue
+				}
 				last := time.Unix(0, lastProgress.Load())
 				reason := ""
 				if time.Since(last) >= idleTimeout {

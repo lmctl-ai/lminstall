@@ -131,7 +131,7 @@ func TestApplyRuleInstallsLMTuiOnLinuxAndWindows(t *testing.T) {
 			if filepath.Base(res.Binary) != tc.exe || filepath.Base(res.BinDir) != "bin" {
 				t.Fatalf("unexpected binary/bindir: %+v", res)
 			}
-			if _, err := os.Stat(filepath.Join(m.Root, "rules", "programs.dslb")); err != nil {
+			if _, err := os.Stat(filepath.Join(m.Root, "rules", "programs-1.dslb")); err != nil {
 				t.Fatalf("expected rules cache to be saved: %v", err)
 			}
 			b, err := os.ReadFile(filepath.Join(m.dir("lmtui"), "receipt.json"))
@@ -297,5 +297,33 @@ func TestApplyRuleInstallsPiMatchesLegacyOnLinuxAndWindows(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestApplyRuleRejectsNamesThatLeaveTheRoot(t *testing.T) {
+	m, _ := fixture(t)
+	for _, id := range []string{"../evil", "a/b", `a\b`, "..", ""} {
+		for _, op := range []string{"install", "uninstall"} {
+			if _, err := m.ApplyRule(context.Background(), op, id, RuleOptions{Bytecode: programs.Bytecode}); err == nil || !strings.Contains(err.Error(), "invalid program name") {
+				t.Fatalf("%s %q: got %v", op, id, err)
+			}
+		}
+	}
+}
+
+func TestReplaceDirKeepsOldWhenNewIsMissing(t *testing.T) {
+	dir := t.TempDir()
+	final := filepath.Join(dir, "npm")
+	if err := os.MkdirAll(final, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(final, "old"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceDir(filepath.Join(dir, "missing"), final); err == nil {
+		t.Fatal("expected an error")
+	}
+	if _, err := os.Stat(filepath.Join(final, "old")); err != nil {
+		t.Fatalf("previous installation lost: %v", err)
 	}
 }

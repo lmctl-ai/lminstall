@@ -25,6 +25,7 @@ const (
 	DefaultRulesTimeout     = 5 * time.Second
 	maxRulesManifestBytes   = 8 * 1024
 	maxRulesFileBytes       = 4 * 1024 * 1024
+	rulesCheckTimeout       = 3 * time.Second
 )
 
 var (
@@ -53,6 +54,8 @@ type StoreOptions struct {
 	Timeout     time.Duration
 	Schema      []byte
 	Builtin     []byte
+	// OnAbort ends the process when a rule file eats memory while it is checked.
+	OnAbort func(reason string)
 }
 
 // LoadedRules holds verified bytecode and where it came from.
@@ -81,7 +84,30 @@ func validateRulesManifest(m RulesManifest) error {
 
 // validateRulesBytecode loads the bytecode against schema and confirms every
 // rule reports its own name without performing network or disk operations.
-func validateRulesBytecode(bytecode, schema []byte) error {
+func validateRulesBytecode(bytecode, schema []byte, onAbort func(reason string)) error {
+	done := make(chan error, 1)
+	limit := heapBytes() + maxRuleHeapBytes
+	go func() { done <- checkRules(bytecode, schema) }()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(rulesCheckTimeout)
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-deadline:
+			return fmt.Errorf("check took longer than %s", rulesCheckTimeout)
+		case <-tick.C:
+			if heapBytes() > limit {
+				reason := fmt.Sprintf("used more than %d MiB while checked", maxRuleHeapBytes>>20)
+				onAbort(reason)
+				return errors.New(reason)
+			}
+		}
+	}
+}
+
+func checkRules(bytecode, schema []byte) error {
 	if len(bytecode) == 0 {
 		return errors.New("empty rules bytecode")
 	}
@@ -179,7 +205,7 @@ func validateRulesBytecode(bytecode, schema []byte) error {
 	return nil
 }
 
-func readCachedRules(cacheDir string, schema []byte) (RulesManifest, []byte, error) {
+func readCachedRules(cacheDir string, schema []byte, onAbort func(string)) (RulesManifest, []byte, error) {
 	var m RulesManifest
 	if cacheDir == "" {
 		return m, nil, os.ErrNotExist
@@ -194,7 +220,7 @@ func readCachedRules(cacheDir string, schema []byte) (RulesManifest, []byte, err
 	if err = validateRulesManifest(m); err != nil {
 		return m, nil, err
 	}
-	bc, err := os.ReadFile(filepath.Join(cacheDir, "programs.dslb"))
+	bc, err := os.ReadFile(filepath.Join(cacheDir, m.File))
 	if err != nil {
 		return m, nil, err
 	}
@@ -205,7 +231,7 @@ func readCachedRules(cacheDir string, schema []byte) (RulesManifest, []byte, err
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), m.SHA256) {
 		return m, nil, errors.New("cached rules checksum mismatch")
 	}
-	if err = validateRulesBytecode(bc, schema); err != nil {
+	if err = validateRulesBytecode(bc, schema, onAbort); err != nil {
 		return m, nil, err
 	}
 	return m, bc, nil
@@ -226,13 +252,17 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		f.Close()
 		return err
 	}
+	if err = f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	if err = f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(name, path)
 }
 
-func saveCachedRules(cacheDir string, manifest RulesManifest, bytecode []byte) error {
+func saveCachedRules(cacheDir string, manifest RulesManifest, bytecode []byte, previous string) error {
 	if cacheDir == "" {
 		return nil
 	}
@@ -243,25 +273,28 @@ func saveCachedRules(cacheDir string, manifest RulesManifest, bytecode []byte) e
 	if err != nil {
 		return err
 	}
-	if err = writeFileAtomic(filepath.Join(cacheDir, "programs.dslb"), bytecode, 0o600); err != nil {
+	// The numbered file first and the manifest that names it last: whenever this
+	// stops, the manifest on disk still belongs to a complete file.
+	if err = writeFileAtomic(filepath.Join(cacheDir, manifest.File), bytecode, 0o600); err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(cacheDir, "latest.json"), mb, 0o600)
+	if err = writeFileAtomic(filepath.Join(cacheDir, "latest.json"), mb, 0o600); err != nil {
+		return err
+	}
+	// The previous file stays: another run may just have read its manifest.
+	if entries, err := os.ReadDir(cacheDir); err == nil {
+		for _, e := range entries {
+			if n := e.Name(); rulesFilePattern.MatchString(n) && n != manifest.File && n != previous {
+				os.Remove(filepath.Join(cacheDir, n))
+			}
+		}
+	}
+	return nil
 }
 
 func fetchHTTPSBytes(ctx context.Context, httpClient *http.Client, rawURL string, maxBytes int64, timeout time.Duration) ([]byte, error) {
 	if !secureURL(rawURL) {
 		return nil, fmt.Errorf("rules download requires HTTPS: %s", rawURL)
-	}
-	c := *httpClient
-	c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if !secureURL(next.URL.String()) {
-			return fmt.Errorf("redirect requires HTTPS: %s", next.URL)
-		}
-		if len(via) >= 10 {
-			return errors.New("stopped after 10 redirects")
-		}
-		return nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -270,6 +303,20 @@ func fetchHTTPSBytes(ctx context.Context, httpClient *http.Client, rawURL string
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "lminstall")
+	c := *httpClient
+	c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if !secureURL(next.URL.String()) {
+			return fmt.Errorf("redirect requires HTTPS: %s", next.URL)
+		}
+		// Nothing but this host vouches for the rules.
+		if !strings.EqualFold(next.URL.Host, req.URL.Host) {
+			return fmt.Errorf("redirect to another host: %s", next.URL.Host)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		return nil, err
@@ -312,7 +359,15 @@ func LoadRules(ctx context.Context, opts StoreOptions) (LoadedRules, error) {
 		builtin = programs.Bytecode
 	}
 
-	cachedMeta, cachedBC, cacheErr := readCachedRules(opts.CacheDir, schema)
+	onAbort := opts.OnAbort
+	if onAbort == nil {
+		onAbort = func(reason string) {
+			fmt.Fprintf(os.Stderr, "lminstall: rules %s; aborting\n", reason)
+			os.Exit(1)
+		}
+	}
+
+	cachedMeta, cachedBC, cacheErr := readCachedRules(opts.CacheDir, schema, onAbort)
 	hasCache := cacheErr == nil
 
 	fallback := func(reason string) (LoadedRules, error) {
@@ -325,7 +380,7 @@ func LoadRules(ctx context.Context, opts StoreOptions) (LoadedRules, error) {
 				Notice:   fmt.Sprintf("using cached rules #%d (%s)", m.Number, reason),
 			}, nil
 		}
-		if err := validateRulesBytecode(builtin, schema); err != nil {
+		if err := validateRulesBytecode(builtin, schema, onAbort); err != nil {
 			return LoadedRules{}, fmt.Errorf("built-in rules invalid: %w", err)
 		}
 		return LoadedRules{
@@ -359,6 +414,15 @@ func LoadRules(ctx context.Context, opts StoreOptions) (LoadedRules, error) {
 		}
 	}
 
+	// A file that had to end the process once is not tried again.
+	refused := ""
+	if opts.CacheDir != "" {
+		refused = filepath.Join(opts.CacheDir, "refused")
+		if b, err := os.ReadFile(refused); err == nil && strings.EqualFold(string(b), meta.SHA256) {
+			return fallback("refused " + meta.File + ": it used too much memory before")
+		}
+	}
+
 	baseURL, err := url.Parse(manifestURL)
 	if err != nil {
 		return fallback("invalid manifest URL: " + err.Error())
@@ -379,14 +443,25 @@ func LoadRules(ctx context.Context, opts StoreOptions) (LoadedRules, error) {
 	if !strings.EqualFold(hex.EncodeToString(sum[:]), meta.SHA256) {
 		return fallback(fmt.Sprintf("checksum mismatch for %s", meta.File))
 	}
-	if err = validateRulesBytecode(bc, schema); err != nil {
+	if err = validateRulesBytecode(bc, schema, func(reason string) {
+		if refused != "" && os.MkdirAll(opts.CacheDir, 0o700) == nil {
+			_ = writeFileAtomic(refused, []byte(meta.SHA256), 0o600)
+		}
+		onAbort(meta.File + " " + reason + ", the next run does without it")
+	}); err != nil {
 		return fallback(fmt.Sprintf("invalid bytecode %s: %v", meta.File, err))
 	}
-	_ = saveCachedRules(opts.CacheDir, meta, bc)
 	m := meta
 	notice := ""
+	previous := ""
+	if hasCache {
+		previous = cachedMeta.File
+	}
 	if hasCache && meta.Number < cachedMeta.Number && meta.Rollback {
 		notice = fmt.Sprintf("rolled back rules #%d -> #%d", cachedMeta.Number, meta.Number)
+	}
+	if err = saveCachedRules(opts.CacheDir, meta, bc, previous); err != nil {
+		notice = strings.TrimPrefix(notice+"; rules could not be saved: "+err.Error(), "; ")
 	}
 	return LoadedRules{Bytecode: bc, Source: "remote", Manifest: &m, Notice: notice}, nil
 }

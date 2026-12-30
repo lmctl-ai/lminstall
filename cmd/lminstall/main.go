@@ -154,9 +154,11 @@ func run(args []string) int {
 					r.Reason = recipe.Unavailable
 				}
 			}
+		} else if op == "status" && useRules {
+			r, e = m.RuleStatus(ctx, id)
 		} else if op == "status" {
 			r, e = m.Status(ctx, id)
-		} else if useRules && (op == "install" || op == "upgrade") {
+		} else if useRules {
 			var bc []byte
 			if rulesFile != "" {
 				bc, e = os.ReadFile(rulesFile)

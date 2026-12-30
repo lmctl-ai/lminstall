@@ -145,14 +145,14 @@ func TestLoadRulesRemoteCacheRollbackAndFallback(t *testing.T) {
 	}
 
 	// 8. Verify cache file on disk really holds #1.
-	meta, _, err := readCachedRules(cacheDir, programs.SchemaV0)
+	meta, _, err := readCachedRules(cacheDir, programs.SchemaV0, func(string) {})
 	if err != nil || meta.Number != 1 {
 		t.Fatalf("expected persisted cache #1, got %+v err=%v", meta, err)
 	}
 
 	// 9. Corrupt cached file falls back cleanly to built-in copy when remote is down.
 	mode.Store("down")
-	os.WriteFile(filepath.Join(cacheDir, "programs.dslb"), []byte("corrupt"), 0o600)
+	os.WriteFile(filepath.Join(cacheDir, meta.File), []byte("corrupt"), 0o600)
 	got, err = LoadRules(context.Background(), StoreOptions{ManifestURL: url, CacheDir: cacheDir, HTTPClient: hc})
 	if err != nil || got.Source != "builtin" {
 		t.Fatalf("expected builtin fallback on corrupt cache, got source=%s err=%v", got.Source, err)
@@ -162,5 +162,46 @@ func TestLoadRulesRemoteCacheRollbackAndFallback(t *testing.T) {
 	got, err = LoadRules(context.Background(), StoreOptions{ManifestURL: "http://example.invalid/latest.json", CacheDir: cacheDir, HTTPClient: hc})
 	if err != nil || got.Source != "builtin" || !strings.Contains(got.Notice, "requires HTTPS") {
 		t.Fatalf("expected HTTPS refusal, got source=%s notice=%q err=%v", got.Source, got.Notice, err)
+	}
+}
+
+func TestLoadRulesRefusesRedirectToAnotherHost(t *testing.T) {
+	bc := programs.Bytecode
+	files := func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "latest.json") {
+			w.Write(rulesManifestJSON(9, "programs-9.dslb", bc, false))
+		} else {
+			w.Write(bc)
+		}
+	}
+	other := httptest.NewTLSServer(http.HandlerFunc(files))
+	t.Cleanup(other.Close)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	got, err := LoadRules(context.Background(), StoreOptions{ManifestURL: srv.URL + "/latest.json", CacheDir: t.TempDir(), HTTPClient: srv.Client()})
+	if err != nil || got.Source != "builtin" || !strings.Contains(got.Notice, "another host") {
+		t.Fatalf("got source=%s notice=%q err=%v", got.Source, got.Notice, err)
+	}
+}
+
+func TestCachedRulesSurviveStopBeforeManifest(t *testing.T) {
+	bc := programs.Bytecode
+	dir := t.TempDir()
+	var m RulesManifest
+	if err := json.Unmarshal(rulesManifestJSON(4, "programs-4.dslb", bc, false), &m); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCachedRules(dir, m, bc, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Killed after the new file was written, before the manifest named it.
+	if err := os.WriteFile(filepath.Join(dir, "programs-5.dslb"), []byte("newer"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := readCachedRules(dir, programs.SchemaV0, func(string) {})
+	if err != nil || got.Number != 4 {
+		t.Fatalf("got #%d err=%v", got.Number, err)
 	}
 }
