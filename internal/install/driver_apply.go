@@ -208,7 +208,24 @@ func (h *ruleHooks) NPM(spec string) error {
 	}
 	h.npmStage = stage
 	npm := newNPMClient(h.m, h.m.Log)
-	root, err := npm.installInto(h.ctx, stage, spec, h.m.OS)
+	var root *npmNode
+	if spec == "" {
+		if h.archive == "" {
+			return errors.New("npm with empty spec requires a prior fetch")
+		}
+		expectedName := ""
+		if p, perr := h.m.Manifest.Provider(h.id); perr == nil {
+			pkg := p.Recipe(h.m.OS).Package
+			if at := strings.LastIndex(pkg, "@"); at > 0 {
+				expectedName = pkg[:at]
+			}
+		}
+		root, err = npm.installLocalTarball(h.ctx, stage, h.archive, expectedName, "", h.m.OS)
+		os.Remove(h.archive)
+		h.archive = ""
+	} else {
+		root, err = npm.installInto(h.ctx, stage, spec, h.m.OS)
+	}
 	if err != nil {
 		return err
 	}
@@ -353,7 +370,57 @@ func (h *ruleHooks) Publish(version string) error {
 		p.Recipes[h.m.OS] = r
 		h.verified = ver
 		return h.writeReceipt(p)
+	case "kimi", "muse":
+		exe := cmd
+		if existing.Binary != "" {
+			exe = existing.Binary
+		}
+		if h.m.OS == "windows" && !strings.HasSuffix(exe, ".exe") {
+			exe += ".exe"
+		}
+		finalRel := filepath.ToSlash(filepath.Join("bin", exe))
+		dest, err := relative(h.dir, finalRel)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if _, statErr := os.Stat(dest); statErr == nil && existingChannel == "kimi" {
+			if err = copyExecutable(dest, dest+".bak"); err != nil {
+				return err
+			}
+		}
+		if err = copyExecutable(filepath.Join(h.dir, filepath.FromSlash(h.binRel)), dest); err != nil {
+			return err
+		}
+		if existingChannel == "kimi" {
+			region := filepath.Join(h.dir, "home", ".kimi-code", "region")
+			if err = os.MkdirAll(filepath.Dir(region), 0o700); err != nil {
+				return err
+			}
+			f, openErr := os.OpenFile(region, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+			if openErr == nil {
+				_, openErr = f.WriteString("mainland-cn\n")
+				f.Close()
+				if openErr != nil {
+					return openErr
+				}
+			} else if !os.IsExist(openErr) {
+				return openErr
+			}
+		}
+		h.binRel = finalRel
+		h.channel = existingChannel
+		r.Channel = existingChannel
+		r.Bin = finalRel
+		p.Recipes[h.m.OS] = r
+		h.verified = ver
+		return h.writeReceipt(p)
 	default:
+		if hasExisting == nil && existing.Binary != "" {
+			p.Binary = existing.Binary
+		}
 		if err = h.m.publishLauncher(p, h.binRel); err != nil {
 			return err
 		}
@@ -443,7 +510,8 @@ func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
 	p := Provider{ID: id, Binary: id, Recipes: map[string]Recipe{m.OS: r}}
 	if existing, err := m.Manifest.Provider(id); err == nil {
 		p.LaunchConfig, res.Source = existing.LaunchConfig, existing.Source
-		if existing.Recipe(m.OS).Channel == "claude" && rec.Channel != "claude" {
+		wantCh := existing.Recipe(m.OS).Channel
+		if (wantCh == "kimi" || wantCh == "muse" || wantCh == "hermes" || wantCh == "claude") && rec.Channel != wantCh {
 			res.State, res.Reason = "incomplete", "installation method changed; run lminstall install "+id+" to use the official native method"
 			return res, nil
 		}

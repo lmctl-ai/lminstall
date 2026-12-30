@@ -38,7 +38,7 @@ var (
 	sha512Digest = regexp.MustCompile(`^sha512:[0-9a-fA-F]{128}$`)
 	nextLinkRE   = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 	versionText  = regexp.MustCompile(`^v?[0-9][0-9A-Za-z.+_-]{0,63}$`)
-	npmSpec      = regexp.MustCompile(`^(?:@[0-9A-Za-z][0-9A-Za-z._-]*/)?[0-9A-Za-z][0-9A-Za-z._-]*@[0-9A-Za-z][0-9A-Za-z.+_-]*$`)
+	npmSpec      = regexp.MustCompile(`^(?:(?:@[0-9A-Za-z][0-9A-Za-z._-]*/)?[0-9A-Za-z][0-9A-Za-z._-]*@[0-9A-Za-z][0-9A-Za-z.+_-]*|git\+https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?(?:#[A-Za-z0-9_./-]+)?)$`)
 	deviceName   = regexp.MustCompile(`(?i)^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)`)
 	errStopped   = errors.New("rule stopped")
 )
@@ -441,7 +441,7 @@ func (j *job) bind(r *lm.Registry) error {
 				return lm.None(), lm.NewHostError("npm refuses a fetched file without checksum")
 			}
 			if spec != "" && !npmSpec.MatchString(spec) {
-				return lm.None(), lm.NewHostError("npm requires NAME@VERSION: " + spec)
+				return lm.None(), lm.NewHostError("npm requires NAME@VERSION or GitHub git+https URL: " + spec)
 			}
 			if err := cur.real(func(h ExecHooks) error { return h.NPM(spec) }); err != nil {
 				return lm.None(), err

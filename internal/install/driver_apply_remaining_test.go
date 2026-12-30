@@ -1,0 +1,331 @@
+package install
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/lmctl-ai/lminstall/programs"
+)
+
+func routeAllToServer(t *testing.T, srv *httptest.Server) *http.Client {
+	t.Helper()
+	baseRT := srv.Client().Transport
+	host := strings.TrimPrefix(srv.URL, "https://")
+	hc := &http.Client{
+		Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+			c := r.Clone(r.Context())
+			u := *c.URL
+			u.Host = host
+			c.URL = &u
+			return baseRT.RoundTrip(c)
+		}),
+	}
+	old := client
+	client = hc
+	t.Cleanup(func() { client = old })
+	return hc
+}
+
+func TestApplyRuleKimiAndMuseMatchLegacy(t *testing.T) {
+	kimiBin := []byte("kimi-native-binary")
+	kimiSum := sha256.Sum256(kimiBin)
+	kimiHex := hex.EncodeToString(kimiSum[:])
+
+	museBin := []byte("muse-native-binary")
+	museSum := sha256.Sum256(museBin)
+	museHex := hex.EncodeToString(museSum[:])
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/kimi-code/latest":
+			w.Write([]byte("1.2.3\n"))
+		case "/kimi-code/binaries/1.2.3/manifest.json":
+			json.NewEncoder(w).Encode(map[string]any{
+				"version": "1.2.3",
+				"platforms": map[string]any{
+					"linux-x64": map[string]any{"filename": "kimi-linux-x64", "checksum": kimiHex},
+					"win32-x64": map[string]any{"filename": "kimi-win32-x64.exe", "checksum": kimiHex},
+				},
+			})
+		case "/kimi-code/binaries/1.2.3/kimi-linux-x64", "/kimi-code/binaries/1.2.3/kimi-win32-x64.exe":
+			w.Write(kimiBin)
+		case "/muse-code/channels/muse-stable":
+			json.NewEncoder(w).Encode(map[string]any{
+				"channel":           "muse-stable",
+				"version":           "2.0.0",
+				"manifest_url":      "https://api.meta.ai/muse-code/releases/2.0.0/manifest.json",
+				"urgency":           "none",
+				"notification_text": "",
+			})
+		case "/muse-code/releases/2.0.0/manifest.json":
+			json.NewEncoder(w).Encode(map[string]any{
+				"version":            "2.0.0",
+				"checksum_algorithm": "sha256",
+				"artifacts": map[string]any{
+					"x86_linux":   map[string]any{"url": "https://api.meta.ai/muse-linux-x64", "checksum": museHex, "size": len(museBin)},
+					"x86_windows": map[string]any{"url": "https://api.meta.ai/muse-windows-x64.exe", "checksum": museHex, "size": len(museBin)},
+				},
+			})
+		case "/muse-linux-x64", "/muse-windows-x64.exe":
+			w.Write(museBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	hc := routeAllToServer(t, srv)
+
+	for _, osName := range []string{"linux", "windows"} {
+		t.Run("kimi-"+osName, func(t *testing.T) {
+			bin := "bin/kimi"
+			if osName == "windows" {
+				bin = "bin/kimi.exe"
+			}
+			legacy, lf := fixture(t)
+			legacy.OS = osName
+			lf.output = "kimi 1.2.3\n"
+			legacy.Manifest.Providers[0] = Provider{
+				ID: "kimi", Binary: "kimi", Source: "https://github.com/MoonshotAI/kimi-code",
+				Recipes: map[string]Recipe{
+					osName: {Channel: "kimi", Bin: bin, BinDir: "bin", UpdateURL: "https://code.kimi.com/kimi-code", Env: map[string]string{"HOME": "{dir}/home"}},
+				},
+			}
+			wantRes, err := legacy.Apply(context.Background(), "install", "kimi")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ruled, rf := fixture(t)
+			ruled.OS = osName
+			rf.output = "kimi 1.2.3\n"
+			ruled.Manifest = legacy.Manifest
+			gotRes, err := ruled.ApplyRule(context.Background(), "install", "kimi", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotRes.Channel != wantRes.Channel || gotRes.Version != wantRes.Version || gotRes.State != "installed" {
+				t.Fatalf("mismatch:\nwant: %+v\ngot:  %+v", wantRes, gotRes)
+			}
+			wantRec, _ := os.ReadFile(filepath.Join(legacy.dir("kimi"), "receipt.json"))
+			gotRec, _ := os.ReadFile(filepath.Join(ruled.dir("kimi"), "receipt.json"))
+			if string(gotRec) != string(wantRec) {
+				t.Fatalf("receipt mismatch:\nwant:\n%s\ngot:\n%s", wantRec, gotRec)
+			}
+			region, err := os.ReadFile(filepath.Join(ruled.dir("kimi"), "home", ".kimi-code", "region"))
+			if err != nil || string(region) != "mainland-cn\n" {
+				t.Fatalf("missing kimi region file: %q %v", region, err)
+			}
+			if st, err := ruled.RuleStatus(context.Background(), "kimi"); err != nil || st.State != "installed" {
+				t.Fatalf("RuleStatus failed: %+v %v", st, err)
+			}
+		})
+
+		t.Run("muse-"+osName, func(t *testing.T) {
+			bin := "bin/muse"
+			if osName == "windows" {
+				bin = "bin/muse.exe"
+			}
+			legacy, lf := fixture(t)
+			legacy.OS = osName
+			lf.output = "muse 2.0.0\n"
+			legacy.Manifest.Providers[0] = Provider{
+				ID: "muse", Binary: "muse", Source: "https://dev.meta.ai/lp/muse-code",
+				Recipes: map[string]Recipe{
+					osName: {Channel: "muse", Bin: bin, BinDir: "bin", UpdateURL: "https://api.meta.ai/muse-code/channels/muse-stable", Env: map[string]string{"HOME": "{dir}/home"}},
+				},
+			}
+			wantRes, err := legacy.Apply(context.Background(), "install", "muse")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ruled, rf := fixture(t)
+			ruled.OS = osName
+			rf.output = "muse 2.0.0\n"
+			ruled.Manifest = legacy.Manifest
+			gotRes, err := ruled.ApplyRule(context.Background(), "install", "muse", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gotRes.Channel != wantRes.Channel || gotRes.Version != wantRes.Version || gotRes.State != "installed" {
+				t.Fatalf("mismatch:\nwant: %+v\ngot:  %+v", wantRes, gotRes)
+			}
+			wantRec, _ := os.ReadFile(filepath.Join(legacy.dir("muse"), "receipt.json"))
+			gotRec, _ := os.ReadFile(filepath.Join(ruled.dir("muse"), "receipt.json"))
+			if string(gotRec) != string(wantRec) {
+				t.Fatalf("receipt mismatch:\nwant:\n%s\ngot:\n%s", wantRec, gotRec)
+			}
+			if st, err := ruled.RuleStatus(context.Background(), "muse"); err != nil || st.State != "installed" {
+				t.Fatalf("RuleStatus failed: %+v %v", st, err)
+			}
+		})
+	}
+}
+
+func TestApplyRuleLMCTLFromGitHubReleaseAndNPMFallback(t *testing.T) {
+	files := map[string]string{
+		"package.json": `{"name":"@lmctl-ai/lmctl","version":"0.2.547","bin":{"lmctl":"bin/lmctl"}}`,
+		"bin/lmctl":    "#!/usr/bin/env node\n",
+	}
+	tb := npmTarball(t, files)
+	sum := sha256.Sum256(tb)
+	hexSum := hex.EncodeToString(sum[:])
+
+	npmFiles := map[string]string{
+		"package.json": `{"name":"@lmctl-ai/lmctl","version":"0.2.540","bin":{"lmctl":"bin/lmctl"}}`,
+		"bin/lmctl":    "#!/usr/bin/env node\n",
+	}
+	npmTB := npmTarball(t, npmFiles)
+	npmSum := sha256.Sum256(npmTB)
+
+	ghDown := false
+	var npmBase string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/lmctl-ai/lmctl/releases/latest/download/latest.json":
+			if ghDown {
+				http.Error(w, "down", http.StatusServiceUnavailable)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{
+				"version": "0.2.547",
+				"file":    "lmctl-ai-lmctl-0.2.547.tgz",
+				"sha256":  hexSum,
+				"size":    len(tb),
+				"commit":  strings.Repeat("a", 40),
+				"date":    "2026-12-30T18:00:00Z",
+			})
+		case "/lmctl-ai/lmctl/releases/download/v0.2.547/lmctl-ai-lmctl-0.2.547.tgz":
+			w.Write(tb)
+		case "/@lmctl-ai/lmctl/latest":
+			json.NewEncoder(w).Encode(map[string]any{"version": "0.2.540"})
+		case "/@lmctl-ai%2flmctl", "/@lmctl-ai/lmctl":
+			json.NewEncoder(w).Encode(map[string]any{
+				"name":      "@lmctl-ai/lmctl",
+				"dist-tags": map[string]string{"latest": "0.2.540"},
+				"versions": map[string]any{
+					"0.2.540": map[string]any{
+						"name":    "@lmctl-ai/lmctl",
+						"version": "0.2.540",
+						"bin":     map[string]string{"lmctl": "bin/lmctl"},
+						"dist": map[string]string{
+							"tarball":   npmBase + "/tarballs/lmctl-0.2.540.tgz",
+							"integrity": "sha256-" + base64.StdEncoding.EncodeToString(npmSum[:]),
+						},
+					},
+				},
+			})
+		case "/tarballs/lmctl-0.2.540.tgz":
+			w.Write(npmTB)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	npmBase = srv.URL
+	t.Setenv("LMINSTALL_NPM_REGISTRY", npmBase)
+	hc := routeAllToServer(t, srv)
+
+	// 1. GitHub primary path.
+	m, f := fixture(t)
+	m.OS = "linux"
+	f.output = "lmctl 0.2.547\n"
+	m.Manifest.Providers[0] = Provider{
+		ID: "lmctl", Binary: "lmctl", Source: "https://github.com/lmctl-ai/lmctl/releases",
+		Recipes: map[string]Recipe{"linux": {Channel: "npm", Package: "@lmctl-ai/lmctl@latest", Repository: "lmctl-ai/lmctl", Bin: "npm/bin/lmctl", BinDir: "npm/bin"}},
+	}
+	res, err := m.ApplyRule(context.Background(), "install", "lmctl", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+	if err != nil || res.State != "installed" || res.Channel != "npm" || res.Version != "lmctl 0.2.547" {
+		t.Fatalf("lmctl rule GitHub install failed: %+v %v", res, err)
+	}
+
+	// 2. Fallback to npm when GitHub is down.
+	ghDown = true
+	m2, f2 := fixture(t)
+	m2.OS = "linux"
+	f2.output = "lmctl 0.2.540\n"
+	m2.Manifest = m.Manifest
+	res2, err := m2.ApplyRule(context.Background(), "install", "lmctl", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+	if err != nil || res2.State != "installed" || res2.Channel != "npm" || res2.Version != "lmctl 0.2.540" {
+		t.Fatalf("lmctl rule npm fallback failed: %+v %v", res2, err)
+	}
+}
+
+func TestApplyRuleClaudeMockUnavailable(t *testing.T) {
+	m, _ := fixture(t)
+	res, err := m.ApplyRule(context.Background(), "install", "claudemock", RuleOptions{Bytecode: programs.Bytecode})
+	if err == nil || res.State != "unavailable" {
+		t.Fatalf("expected unavailable for claudemock, got %+v %v", res, err)
+	}
+}
+
+func TestApplyRuleQwenExecLauncherAndGuiautoWindowsOnly(t *testing.T) {
+	qwenTB := tarGzBytes(t, "qwen", []byte("qwen-bin"))
+	qwenSum := sha256.Sum256(qwenTB)
+	qwenDigest := "sha256:" + hex.EncodeToString(qwenSum[:])
+
+	guiZip := makeZipBytes(t, "guiauto.exe", []byte("gui-bin"))
+	guiSum := sha256.Sum256(guiZip)
+	guiDigest := "sha256:" + hex.EncodeToString(guiSum[:])
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/QwenLM/qwen-code/releases":
+			json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"tag_name": "v2.0.0",
+					"assets": []map[string]any{
+						{"name": "qwen-code-linux-x64.tar.gz", "digest": qwenDigest, "browser_download_url": "https://github.com/QwenLM/qwen-code/releases/download/v2.0.0/qwen-code-linux-x64.tar.gz"},
+					},
+				},
+			})
+		case "/QwenLM/qwen-code/releases/download/v2.0.0/qwen-code-linux-x64.tar.gz":
+			w.Write(qwenTB)
+		case "/repos/lmctl-ai/guiauto-dist/releases/latest":
+			json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.4.0",
+				"assets": []map[string]any{
+					{"name": "guiauto-windows-x64.zip", "digest": guiDigest, "browser_download_url": "https://github.com/lmctl-ai/guiauto-dist/releases/download/v0.4.0/guiauto-windows-x64.zip"},
+				},
+			})
+		case "/lmctl-ai/guiauto-dist/releases/download/v0.4.0/guiauto-windows-x64.zip":
+			w.Write(guiZip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	hc := routeAllToServer(t, srv)
+
+	m, f := fixture(t)
+	m.OS = "linux"
+	f.output = "qwen 2.0.0\n"
+	res, err := m.ApplyRule(context.Background(), "install", "qwen", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+	if err != nil || res.State != "installed" || res.Channel != "release" {
+		t.Fatalf("qwen rule install failed: %+v %v", res, err)
+	}
+	launcher := filepath.Join(m.dir("qwen"), "bin", "qwen")
+	body, err := os.ReadFile(launcher)
+	if err != nil || !strings.HasPrefix(string(body), "#!/bin/sh\nexec ") {
+		t.Fatalf("expected exec wrapper launcher for qwen, got %q (%v)", body, err)
+	}
+
+	if res, err := m.ApplyRule(context.Background(), "install", "guiauto", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc}); err == nil || res.State != "unavailable" {
+		t.Fatalf("expected guiauto unavailable on linux, got %+v %v", res, err)
+	}
+	m.OS = "windows"
+	f.output = "guiauto 0.4.0\n"
+	res, err = m.ApplyRule(context.Background(), "install", "guiauto", RuleOptions{Bytecode: programs.Bytecode, HTTPClient: hc})
+	if err != nil || res.State != "installed" || filepath.Base(res.Binary) != "guiauto.exe" {
+		t.Fatalf("guiauto rule install failed on windows: %+v %v", res, err)
+	}
+}
