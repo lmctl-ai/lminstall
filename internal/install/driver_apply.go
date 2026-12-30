@@ -41,6 +41,7 @@ type ruleHooks struct {
 	npmStage   string
 	binRel     string
 	binDirRel  string
+	isBareFile bool
 	linkCmd    string
 	linkFile   string
 	linkMode   string
@@ -166,6 +167,16 @@ func (h *ruleHooks) Unpack(entry, digest string) error {
 	} else {
 		binPath = h.archive
 		h.archive = ""
+		h.isBareFile = true
+		if entry != "" {
+			named := filepath.Join(h.stage, filepath.Base(entry))
+			if named != binPath {
+				if err := os.Rename(binPath, named); err != nil {
+					return err
+				}
+				binPath = named
+			}
+		}
 	}
 	if binPath != "" {
 		if digest != "" {
@@ -265,21 +276,91 @@ func (h *ruleHooks) Publish(version string) error {
 	if h.binRel == "" {
 		return errors.New("publish requires an unpacked executable")
 	}
+	if h.isBareFile && h.linkFile != "" {
+		curPath := filepath.Join(h.dir, filepath.FromSlash(h.binRel))
+		named := filepath.Join(h.stage, filepath.Base(h.linkFile))
+		if named != curPath {
+			if err := os.Rename(curPath, named); err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(h.dir, named)
+			if err != nil {
+				return err
+			}
+			h.binRel = filepath.ToSlash(rel)
+		}
+	}
 	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode}
 	p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
-	if existing, err := h.m.Manifest.Provider(h.id); err == nil {
+	existing, hasExisting := h.m.Manifest.Provider(h.id)
+	existingChannel := ""
+	if hasExisting == nil {
 		p.Source = existing.Source
+		existingChannel = existing.Recipe(h.m.OS).Channel
 	}
-	ver, err := h.m.verifiedVersion(h.ctx, p, r, h.binRel, strings.TrimPrefix(version, "v"))
+	cleanVer := strings.TrimPrefix(version, "v")
+	ver, err := h.m.verifiedVersion(h.ctx, p, r, h.binRel, cleanVer)
 	if err != nil {
 		return err
 	}
-	if err = h.m.publishLauncher(p, h.binRel); err != nil {
-		return err
+	switch existingChannel {
+	case "claude":
+		exe := cmd
+		if h.m.OS == "windows" {
+			exe += ".exe"
+		}
+		finalRel := filepath.ToSlash(filepath.Join("versions", cleanVer, exe))
+		dest, err := relative(h.dir, finalRel)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if err = copyExecutable(filepath.Join(h.dir, filepath.FromSlash(h.binRel)), dest); err != nil {
+			return err
+		}
+		h.binRel = finalRel
+		h.channel = "claude"
+		r.Channel = "claude"
+		r.Bin = finalRel
+		p.Recipes[h.m.OS] = r
+		if err = h.m.publishLauncher(p, finalRel); err != nil {
+			return err
+		}
+		h.verified = ver
+		return h.writeReceipt(p)
+	case "update-manifest":
+		exe := cmd
+		if h.m.OS == "windows" {
+			exe += ".exe"
+		}
+		finalRel := filepath.ToSlash(filepath.Join("bin", exe))
+		dest, err := relative(h.dir, finalRel)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if err = copyExecutable(filepath.Join(h.dir, filepath.FromSlash(h.binRel)), dest); err != nil {
+			return err
+		}
+		h.binRel = finalRel
+		h.channel = "update-manifest"
+		r.Channel = "update-manifest"
+		r.Bin = finalRel
+		p.Recipes[h.m.OS] = r
+		h.verified = ver
+		return h.writeReceipt(p)
+	default:
+		if err = h.m.publishLauncher(p, h.binRel); err != nil {
+			return err
+		}
+		h.verified = ver
+		h.keepStage = true
+		return h.writeReceipt(p)
 	}
-	h.verified = ver
-	h.keepStage = true
-	return h.writeReceipt(p)
 }
 
 // replaceDir puts stage at final. The previous directory is only removed after
