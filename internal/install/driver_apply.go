@@ -242,7 +242,7 @@ func (h *ruleHooks) Publish(version string) error {
 			binDir = "npm"
 		}
 		staged := filepath.ToSlash(filepath.Join(filepath.Base(h.npmStage), strings.TrimPrefix(bin, "npm/")))
-		r := Recipe{Channel: "npm", Bin: bin, BinDir: binDir}
+		r := Recipe{Channel: "npm", Bin: bin, BinDir: binDir, Env: h.m.recipeEnv(h.id)}
 		p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
 		if existing, err := h.m.Manifest.Provider(h.id); err == nil {
 			p.LaunchConfig = existing.LaunchConfig
@@ -290,7 +290,7 @@ func (h *ruleHooks) Publish(version string) error {
 			h.binRel = filepath.ToSlash(rel)
 		}
 	}
-	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode}
+	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode, Env: h.m.recipeEnv(h.id)}
 	p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
 	existing, hasExisting := h.m.Manifest.Provider(h.id)
 	existingChannel := ""
@@ -407,6 +407,15 @@ func (h *ruleHooks) writeReceipt(p Provider) error {
 	return nil
 }
 
+// recipeEnv keeps the environment the catalog runs a program in: some must not
+// see the home directory of the person while their version is checked.
+func (m *Manager) recipeEnv(id string) map[string]string {
+	if p, err := m.Manifest.Provider(id); err == nil {
+		return p.Recipe(m.OS).Env
+	}
+	return nil
+}
+
 // RuleStatus reports a program installed from a rule, from its receipt alone:
 // a program that only the rules know has no catalog entry.
 func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
@@ -430,10 +439,14 @@ func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
 		return res, nil
 	}
 	res.Channel = rec.Channel
-	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir}
+	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir, Env: m.recipeEnv(id)}
 	p := Provider{ID: id, Binary: id, Recipes: map[string]Recipe{m.OS: r}}
 	if existing, err := m.Manifest.Provider(id); err == nil {
 		p.LaunchConfig, res.Source = existing.LaunchConfig, existing.Source
+		if existing.Recipe(m.OS).Channel == "claude" && rec.Channel != "claude" {
+			res.State, res.Reason = "incomplete", "installation method changed; run lminstall install "+id+" to use the official native method"
+			return res, nil
+		}
 	}
 	version, err := m.verify(ctx, p, r, rec.Bin)
 	if err == nil && usesLauncher(r.Channel) {

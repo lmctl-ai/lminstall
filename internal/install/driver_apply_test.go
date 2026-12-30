@@ -656,3 +656,49 @@ func TestApplyRuleRejectsBadAgySHA512(t *testing.T) {
 		t.Fatalf("unverified binary executed: %v", f.calls)
 	}
 }
+
+type envRunner struct {
+	fakeRunner
+	homes []string
+}
+
+func (r *envRunner) Run(ctx context.Context, args []string, cwd string, env map[string]string, capture bool) (string, error) {
+	r.homes = append(r.homes, env["HOME"])
+	return r.fakeRunner.Run(ctx, args, cwd, env, capture)
+}
+
+// Without the catalog environment the version check runs in the home directory
+// of the person, where the program may write next to the sign-in files.
+func TestRuleRunsProgramInCatalogHome(t *testing.T) {
+	m, _ := fixture(t)
+	runner := &envRunner{fakeRunner: fakeRunner{output: "agy 0.9.0\n"}}
+	m.Runner = runner
+	m.Manifest.Providers[0] = Provider{ID: "agy", Binary: "agy", Recipes: map[string]Recipe{
+		"linux": {Channel: "update-manifest", Bin: "bin/agy", BinDir: "bin", Env: map[string]string{"HOME": "{dir}/home"}},
+	}}
+	dir := m.dir("agy")
+	stage := filepath.Join(dir, "payload-stage-1")
+	if err := os.MkdirAll(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{".lminstall-owner": "agy\n", "payload-stage-1/agy": "binary"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &ruleHooks{ctx: context.Background(), m: m, dir: dir, id: "agy", stage: stage, binRel: "payload-stage-1/agy", linkCmd: "agy"}
+	if err := h.Publish("0.9.0"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := m.RuleStatus(context.Background(), "agy"); err != nil || st.State != "installed" {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	if len(runner.homes) != 2 {
+		t.Fatalf("runs: %v", runner.homes)
+	}
+	for _, home := range runner.homes {
+		if filepath.Clean(home) != filepath.Join(dir, "home") {
+			t.Fatalf("ran in home %q", home)
+		}
+	}
+}
