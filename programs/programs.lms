@@ -1,0 +1,220 @@
+program = _lmcode_ schema="v0.json";
+
+fn read_text(j: Job, url: string) -> string {
+  let env = json_parse(j.read(url));
+  let out = "";
+  if (env.get("ok").as_bool()) { out = env.get("body").as_string(); }
+  return out;
+}
+
+fn find_sha256sum(body: string, file: string) -> string {
+  let target = "  " + file;
+  let star = " *" + file;
+  let rest = body;
+  let keep = true;
+  let found = "";
+  while (keep && found == "") {
+    let nl = str_find(rest, "\n");
+    let line = rest;
+    if (nl < 0) {
+      keep = false;
+    } else {
+      line = str_substr(rest, 0, nl);
+      rest = str_substr(rest, nl + 1, str_len(rest) - nl - 1);
+    }
+    let clean = str_trim(line);
+    if ((str_ends_with(clean, target) || str_ends_with(clean, star)) && str_len(clean) >= 64) {
+      found = str_substr(clean, 0, 64);
+    }
+  }
+  return found;
+}
+
+fn github_release(j: Job, repo: string, file: string, exe: string, cmd: string, link_mode: string) -> void {
+  let env = json_parse(j.read("https://api.github.com/repos/" + repo + "/releases/latest"));
+  let tag = "";
+  let url = "";
+  let digest = "";
+  let proceed = true;
+  if (env.get("ok").as_bool()) {
+    let rel = json_parse(env.get("body").as_string());
+    tag = rel.get("tag_name").as_string();
+    if (!j.want(tag)) {
+      proceed = false;
+    } else {
+      let assets = rel.get("assets");
+      let found = false;
+      let sums_url = "";
+      for (i in range(0, assets.len())) {
+        let a = assets.at(i);
+        let name = a.get("name").as_string();
+        if (name == file) {
+          found = true;
+          url = a.get("browser_download_url").as_string();
+          if (a.has("digest") && a.get("digest").kind() == "string") {
+            digest = a.get("digest").as_string();
+          }
+        }
+        if (name == "SHA256SUMS") {
+          sums_url = a.get("browser_download_url").as_string();
+        }
+      }
+      if (!found) {
+        j.stop("unavailable", "no build for this computer: " + file);
+        proceed = false;
+      } else if (digest == "") {
+        if (sums_url == "") {
+          j.stop("error", "release has no checksum for " + file);
+          proceed = false;
+        } else {
+          let h = find_sha256sum(read_text(j, sums_url), file);
+          if (h == "") {
+            j.stop("error", "checksum not found in SHA256SUMS for " + file);
+            proceed = false;
+          } else {
+            digest = "sha256:" + h;
+          }
+        }
+      }
+    }
+  } else {
+    let status = env.get("status").as_int();
+    if (status == 403 || status == 429) {
+      let pub = json_parse(j.read("https://github.com/" + repo + "/releases/latest"));
+      let loc = pub.get("location").as_string();
+      let marker = "/releases/tag/";
+      let idx = str_find(loc, marker);
+      if (idx < 0) {
+        j.stop("error", "cannot determine latest release for " + repo);
+        proceed = false;
+      } else {
+        tag = str_substr(loc, idx + str_len(marker), str_len(loc) - idx - str_len(marker));
+        if (!j.want(tag)) {
+          proceed = false;
+        } else {
+          let base = "https://github.com/" + repo + "/releases/download/" + tag + "/";
+          url = base + file;
+          let sums = read_text(j, base + "SHA256SUMS");
+          let h = find_sha256sum(sums, file);
+          if (h == "") {
+            j.stop("unavailable", "no build for this computer: " + file);
+            proceed = false;
+          } else {
+            digest = "sha256:" + h;
+          }
+        }
+      }
+    } else {
+      j.stop("error", "cannot read release metadata for " + repo);
+      proceed = false;
+    }
+  }
+  if (proceed) {
+    j.fetch(url, digest, "");
+    j.unpack(exe, "");
+    j.link(cmd, exe, link_mode);
+    j.publish();
+  }
+}
+
+@lmtui
+fn lmtui(j: Job) -> void implements Program {
+  j.names("lmtui", "lmctl tool: terminal sessions");
+  j.old_name("tuiauto");
+  let ext = ".tar.gz";
+  let exe = "lmtui";
+  if (j.os() == "windows") {
+    ext = ".zip";
+    exe = "lmtui.exe";
+  }
+  github_release(j, "lmctl-ai/lmtui", "lmtui-" + j.os() + "-" + j.cpu() + ext, exe, "lmtui", "");
+}
+
+@pi
+fn pi(j: Job) -> void implements Program {
+  j.names("pi", "coding agent");
+  let body = read_text(j, "https://registry.npmjs.org/@earendil-works/pi-coding-agent/latest");
+  if (body == "") {
+    j.stop("error", "cannot read npm metadata for @earendil-works/pi-coding-agent");
+  } else {
+    let v = json_parse(body).get("version").as_string();
+    if (j.want(v)) {
+      j.npm("@earendil-works/pi-coding-agent@" + v);
+      j.link("pi", "pi", "");
+      j.publish();
+    }
+  }
+}
+
+@claude
+fn claude(j: Job) -> void implements Program {
+  j.names("claude", "Claude Code CLI");
+  let base = "https://downloads.claude.ai/claude-code-releases";
+  let version = str_trim(read_text(j, base + "/latest"));
+  if (version == "") {
+    j.stop("error", "cannot read Claude Code latest version");
+  } else if (j.want(version)) {
+    let platform = j.os() + "-" + j.cpu();
+    let exe = "claude";
+    if (j.os() == "windows") {
+      platform = "win32-" + j.cpu();
+      exe = "claude.exe";
+    } else if (j.os() == "linux" && j.libc() == "musl") {
+      platform = "linux-" + j.cpu() + "-musl";
+    }
+    let mbody = read_text(j, base + "/" + version + "/manifest.json");
+    if (mbody == "") {
+      j.stop("error", "cannot read Claude Code manifest for " + version);
+    } else {
+      let platforms = json_parse(mbody).get("platforms");
+      if (!platforms.has(platform)) {
+        j.stop("unavailable", "platform " + platform + " not found in Claude Code manifest " + version);
+      } else {
+        let asset = platforms.get(platform);
+        let checksum = asset.get("checksum").as_string();
+        let size = "";
+        if (asset.has("size") && asset.get("size").kind() == "int") {
+          size = asset.get("size").to_json();
+        }
+        j.fetch(base + "/" + version + "/" + platform + "/" + exe, "sha256:" + checksum, size);
+        j.unpack(exe, "");
+        j.link("claude", exe, "");
+        j.publish();
+      }
+    }
+  }
+}
+
+@agy
+fn agy(j: Job) -> void implements Program {
+  j.names("agy", "Antigravity CLI");
+  let arch = j.cpu();
+  if (arch == "x64") { arch = "amd64"; }
+  let murl = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/" + j.os() + "_" + arch + ".json";
+  let body = read_text(j, murl);
+  if (body == "") {
+    j.stop("error", "cannot read Antigravity manifest for " + j.os() + "_" + arch);
+  } else {
+    let meta = json_parse(body);
+    let version = meta.get("version").as_string();
+    if (j.want(version)) {
+      let url = meta.get("url").as_string();
+      let sha512 = meta.get("sha512").as_string();
+      j.fetch(url, "sha512:" + sha512, "");
+      let entry = "antigravity";
+      let target = "antigravity";
+      if (!str_contains(url, ".tar.gz")) {
+        entry = "";
+        target = "agy";
+        if (j.os() == "windows") { target = "agy.exe"; }
+      }
+      j.unpack(entry, "");
+      j.link("agy", target, "");
+      j.publish();
+    }
+  }
+}
+
+end _lmcode_
+r = run_lmcode(program, {command: ["sh", "-c", "cp -f \"$1\" programs.dslb && chmod 0644 programs.dslb && printf 'LMCODE_RETURN_BEGIN\\n{\"ok\":true,\"result\":\"ok\"}\\nLMCODE_RETURN_END\\n'", "sh", "$DSLFILE"]});
+print(json_stringify(r));

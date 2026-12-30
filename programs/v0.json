@@ -1,0 +1,30 @@
+{
+  "dsl.schema": 2,
+  "name": "lminstall_v0",
+  "types": {
+    "Job": {
+      "methods": {
+        "names":    [{"params": ["string", "string"], "returns": "void"}],
+        "old_name": [{"params": ["string"], "returns": "void"}],
+        "os":       [{"params": [], "returns": "string"}],
+        "cpu":      [{"params": [], "returns": "string"}],
+        "libc":     [{"params": [], "returns": "string"}],
+        "asked":    [{"params": [], "returns": "string"}],
+        "read":     [{"params": ["string"], "returns": "string"}],
+        "want":     [{"params": ["string"], "returns": "bool"}],
+        "fetch":    [{"params": ["string", "string", "string"], "returns": "void"}],
+        "unpack":   [{"params": ["string", "string"], "returns": "void"}],
+        "npm":      [{"params": ["string"], "returns": "void"}],
+        "link":     [{"params": ["string", "string", "string"], "returns": "void"}],
+        "publish":  [{"params": [], "returns": "void"}],
+        "stop":     [{"params": ["string", "string"], "returns": "void"}]
+      }
+    }
+  },
+  "interfaces": {
+    "Program": {
+      "params": [{"name": "j", "type": "Job"}],
+      "returns": "void"
+    }
+  }
+}
