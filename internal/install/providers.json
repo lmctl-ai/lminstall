@@ -721,6 +721,7 @@
         "linux": {
           "channel": "npm",
           "package": "@lmctl-ai/lmctl@latest",
+          "repository": "lmctl-ai/lmctl",
           "bin": "npm/bin/lmctl",
           "bin_dir": "npm/bin",
           "args": []
@@ -728,6 +729,7 @@
         "darwin": {
           "channel": "npm",
           "package": "@lmctl-ai/lmctl@latest",
+          "repository": "lmctl-ai/lmctl",
           "bin": "npm/bin/lmctl",
           "bin_dir": "npm/bin",
           "args": []
@@ -735,6 +737,7 @@
         "windows": {
           "channel": "npm",
           "package": "@lmctl-ai/lmctl@latest",
+          "repository": "lmctl-ai/lmctl",
           "bin": "npm/lmctl.cmd",
           "bin_dir": "npm",
           "args": []
