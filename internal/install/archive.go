@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Zero deadlines: caller cancellation is the only application-imposed bound.
@@ -51,11 +52,17 @@ func download(ctx context.Context, url, dest, digest string) error {
 	if !strings.HasPrefix(url, "https://") {
 		return fmt.Errorf("download requires HTTPS: %s", url)
 	}
-	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
+	dctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	req, e := http.NewRequestWithContext(dctx, "GET", url, nil)
 	if e != nil {
 		return e
 	}
 	req.Header.Set("User-Agent", "lminstall")
+	idle := time.AfterFunc(releaseIdleTimeout, func() {
+		cancel(fmt.Errorf("no data for %s", releaseIdleTimeout))
+	})
+	defer idle.Stop()
 	resp, e := secureDo(req)
 	if e != nil {
 		return e
@@ -79,8 +86,11 @@ func download(ctx context.Context, url, dest, digest string) error {
 	} else if strings.HasPrefix(digest, "sha1:") {
 		hash = sha1.New()
 	}
-	_, copyErr := io.Copy(io.MultiWriter(f, hash), resp.Body)
+	_, copyErr := io.Copy(io.MultiWriter(f, hash), &idleReader{Reader: resp.Body, timer: idle, after: releaseIdleTimeout})
 	closeErr := f.Close()
+	if cause := context.Cause(dctx); cause != nil {
+		return fmt.Errorf("incomplete download of %s: %w", url, cause)
+	}
 	if copyErr != nil {
 		return copyErr
 	}

@@ -40,22 +40,32 @@ func run(args []string) int {
 	root := ""
 	asJSON := false
 	manifestPath := ""
+	useRules := false
+	rulesURL := ""
+	rulesFile := ""
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
 			asJSON = true
-		case "--root", "--manifest":
+		case "--use-rules":
+			useRules = true
+		case "--root", "--manifest", "--rules-url", "--rules-file":
 			flag := args[i]
 			i++
 			if i == len(args) {
 				fmt.Fprintln(os.Stderr, flag+" needs a value")
 				return 2
 			}
-			if flag == "--root" {
+			switch flag {
+			case "--root":
 				root = args[i]
-			} else {
+			case "--manifest":
 				manifestPath = args[i]
+			case "--rules-url":
+				rulesURL = args[i]
+			case "--rules-file":
+				rulesFile = args[i]
 			}
 		default:
 			if strings.HasPrefix(args[i], "-") {
@@ -144,8 +154,18 @@ func run(args []string) int {
 					r.Reason = recipe.Unavailable
 				}
 			}
+		} else if op == "status" && useRules {
+			r, e = m.RuleStatus(ctx, id)
 		} else if op == "status" {
 			r, e = m.Status(ctx, id)
+		} else if useRules {
+			var bc []byte
+			if rulesFile != "" {
+				bc, e = os.ReadFile(rulesFile)
+			}
+			if e == nil {
+				r, e = m.ApplyRule(ctx, op, id, install.RuleOptions{Bytecode: bc, RulesURL: rulesURL})
+			}
 		} else {
 			r, e = m.Apply(ctx, op, id)
 		}
