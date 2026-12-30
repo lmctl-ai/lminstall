@@ -1,8 +1,5 @@
 name: ci
 on:
-  # Pushes to main run through release.yml, which calls this workflow and only
-  # publishes binaries when it passes.
-  pull_request:
   workflow_dispatch:
   workflow_call:
 permissions:
