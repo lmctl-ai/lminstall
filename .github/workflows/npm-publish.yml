@@ -15,8 +15,6 @@ on:
         description: Release tag to publish (default is the latest release)
         required: false
         default: ''
-  schedule:
-    - cron: '17 * * * *'
 
 permissions:
   contents: read
