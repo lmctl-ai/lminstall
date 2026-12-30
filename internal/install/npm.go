@@ -4,12 +4,14 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // A Go implementation of the part of `npm install --global` that provider
@@ -28,7 +31,280 @@ import (
 // process is started. Lifecycle scripts are never executed (equivalent to
 // --ignore-scripts); packages that need them must ship a runnable payload.
 
-const defaultNPMRegistry = "https://registry.npmjs.org"
+const (
+	defaultNPMRegistry      = "https://registry.npmjs.org"
+	maxReleaseManifestBytes = 8 * 1024
+	maxReleaseTarballBytes  = 128 * 1024 * 1024
+)
+
+var (
+	releaseManifestTimeout = 8 * time.Second
+	releaseIdleTimeout     = 30 * time.Second
+	releaseRepoPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	stableReleaseVersion   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	releaseCommitHex       = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	releaseSHA256Hex       = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+// idleReader fails a transfer that delivers nothing for a whole period, so a
+// stalled server cannot hold an installation (and its lock) forever.
+type idleReader struct {
+	io.Reader
+	timer *time.Timer
+	after time.Duration
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.timer.Reset(r.after)
+	}
+	return n, err
+}
+
+// olderVersionError reports that the selected version is older than the
+// installed one, for example when npm lags behind the GitHub release.
+type olderVersionError struct{ selected, installed string }
+
+func (e *olderVersionError) Error() string {
+	return fmt.Sprintf("selected version %s is older than installed %s", e.selected, e.installed)
+}
+
+func refuseOlder(selected, installed string) error {
+	s, ok := parseSemver(selected)
+	i, known := parseSemver(installed)
+	if ok && known && s.compare(i) < 0 {
+		return &olderVersionError{selected, installed}
+	}
+	return nil
+}
+
+func installedNPMVersion(prefix, goos, name string) string {
+	modules := filepath.Join(prefix, "lib", "node_modules")
+	if goos == "windows" {
+		modules = filepath.Join(prefix, "node_modules")
+	}
+	b, err := os.ReadFile(filepath.Join(modules, filepath.FromSlash(name), "package.json"))
+	var v npmVersion
+	if err != nil || json.Unmarshal(b, &v) != nil {
+		return ""
+	}
+	return v.Version
+}
+
+type releaseTarballManifest struct {
+	Version string `json:"version"`
+	File    string `json:"file"`
+	SHA256  string `json:"sha256"`
+	Size    int64  `json:"size"`
+	Commit  string `json:"commit"`
+	Date    string `json:"date"`
+}
+
+func validateReleaseTarballManifest(meta releaseTarballManifest) error {
+	if !stableReleaseVersion.MatchString(meta.Version) {
+		return fmt.Errorf("invalid release manifest version %q", meta.Version)
+	}
+	if meta.File == "" || meta.File == "." || meta.File == ".." || !strings.HasSuffix(meta.File, ".tgz") || strings.ContainsAny(meta.File, `/\:`) || strings.Contains(meta.File, "..") {
+		return fmt.Errorf("invalid release manifest file %q", meta.File)
+	}
+	if !releaseSHA256Hex.MatchString(meta.SHA256) {
+		return fmt.Errorf("invalid release manifest sha256")
+	}
+	if meta.Size <= 0 || meta.Size > maxReleaseTarballBytes {
+		return fmt.Errorf("invalid release manifest size %d", meta.Size)
+	}
+	if !releaseCommitHex.MatchString(meta.Commit) {
+		return fmt.Errorf("invalid release manifest commit %q", meta.Commit)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, meta.Date); err != nil {
+		return fmt.Errorf("invalid release manifest date %q", meta.Date)
+	}
+	return nil
+}
+
+func secureDoWithTimeout(req *http.Request, timeout time.Duration) (*http.Response, error) {
+	if req.URL.Scheme != "https" {
+		return nil, fmt.Errorf("download requires HTTPS: %s", req.URL)
+	}
+	c := *client
+	if c.Transport == nil {
+		if t, ok := http.DefaultTransport.(*http.Transport); ok {
+			cl := t.Clone()
+			cl.DialContext = (&net.Dialer{Timeout: timeout}).DialContext
+			cl.TLSHandshakeTimeout = timeout
+			cl.ResponseHeaderTimeout = timeout
+			c.Transport = cl
+		}
+	} else if t, ok := c.Transport.(*http.Transport); ok {
+		cl := t.Clone()
+		cl.DialContext = (&net.Dialer{Timeout: timeout}).DialContext
+		cl.TLSHandshakeTimeout = timeout
+		cl.ResponseHeaderTimeout = timeout
+		c.Transport = cl
+	}
+	previous := c.CheckRedirect
+	c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next.URL.Scheme != "https" {
+			return fmt.Errorf("redirect requires HTTPS: %s", next.URL)
+		}
+		if previous != nil {
+			return previous(next, via)
+		}
+		return nil
+	}
+	return c.Do(req)
+}
+
+func (c *npmClient) fetchReleaseTarballManifest(ctx context.Context, repo string) (releaseTarballManifest, bool, error) {
+	var meta releaseTarballManifest
+	if !releaseRepoPattern.MatchString(repo) {
+		return meta, false, fmt.Errorf("invalid release repository %q", repo)
+	}
+	manifestURL := "https://github.com/" + repo + "/releases/latest/download/latest.json"
+	mctx, cancel := context.WithTimeout(ctx, releaseManifestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(mctx, "GET", manifestURL, nil)
+	if err != nil {
+		return meta, false, err
+	}
+	req.Header.Set("User-Agent", "lminstall")
+	resp, err := secureDoWithTimeout(req, releaseManifestTimeout)
+	if err != nil {
+		if ctx.Err() != nil {
+			return meta, false, err
+		}
+		if errors.Is(err, context.DeadlineExceeded) || downloadAvailabilityError(err) {
+			return meta, true, err
+		}
+		return meta, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		statusErr := &downloadStatusError{URL: manifestURL, Status: resp.Status, Code: resp.StatusCode}
+		fallback := resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		return meta, fallback, statusErr
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseManifestBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return meta, false, err
+		}
+		if errors.Is(err, context.DeadlineExceeded) || downloadAvailabilityError(err) {
+			return meta, true, err
+		}
+		return meta, false, err
+	}
+	if len(body) > maxReleaseManifestBytes {
+		return meta, false, fmt.Errorf("release manifest %s exceeds %d bytes", manifestURL, maxReleaseManifestBytes)
+	}
+	if err = json.Unmarshal(body, &meta); err != nil {
+		return meta, false, fmt.Errorf("invalid release manifest %s: %w", manifestURL, err)
+	}
+	if err = validateReleaseTarballManifest(meta); err != nil {
+		return meta, false, fmt.Errorf("invalid release manifest %s: %w", manifestURL, err)
+	}
+	return meta, false, nil
+}
+
+func (c *npmClient) downloadReleaseTarball(ctx context.Context, repo string, meta releaseTarballManifest, dest string) error {
+	tarballURL := "https://github.com/" + repo + "/releases/download/v" + meta.Version + "/" + meta.File
+	dctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	req, err := http.NewRequestWithContext(dctx, "GET", tarballURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "lminstall")
+	resp, err := secureDoWithTimeout(req, releaseManifestTimeout)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &downloadStatusError{URL: tarballURL, Status: resp.Status, Code: resp.StatusCode}
+	}
+	if resp.ContentLength > 0 && resp.ContentLength != meta.Size {
+		return fmt.Errorf("size mismatch for %s: expected %d bytes, got %d", tarballURL, meta.Size, resp.ContentLength)
+	}
+	if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(dest), ".download-")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	defer os.Remove(tmpName)
+	hash := sha256.New()
+	idle := time.AfterFunc(releaseIdleTimeout, func() {
+		cancel(fmt.Errorf("no data for %s", releaseIdleTimeout))
+	})
+	defer idle.Stop()
+	body := &idleReader{Reader: resp.Body, timer: idle, after: releaseIdleTimeout}
+	written, copyErr := io.Copy(io.MultiWriter(f, hash), io.LimitReader(body, meta.Size+1))
+	closeErr := f.Close()
+	if cause := context.Cause(dctx); cause != nil {
+		copyErr = cause // a cancelled transfer can also look like a normal end
+	}
+	if copyErr != nil {
+		return fmt.Errorf("incomplete download of %s: %w", tarballURL, copyErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if written != meta.Size {
+		return fmt.Errorf("size mismatch for %s: expected %d bytes, got %d", tarballURL, meta.Size, written)
+	}
+	if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), meta.SHA256) {
+		return fmt.Errorf("checksum mismatch for %s", tarballURL)
+	}
+	return os.Rename(tmpName, dest)
+}
+
+func (c *npmClient) installReleaseTarballRoot(ctx context.Context, plan *npmPlan, tmp, expectedName, repo string, meta releaseTarballManifest) (*npmNode, error) {
+	file := filepath.Join(tmp, "release.tgz")
+	if err := c.downloadReleaseTarball(ctx, repo, meta, file); err != nil {
+		return nil, err
+	}
+	defer os.Remove(file)
+	stage := filepath.Join(tmp, "release-pkg")
+	if err := extractNPMTarball(file, stage); err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(filepath.Join(stage, "package.json"))
+	if err != nil {
+		return nil, fmt.Errorf("release tarball %s has no package.json: %w", meta.File, err)
+	}
+	var v npmVersion
+	if err = json.Unmarshal(b, &v); err != nil {
+		return nil, fmt.Errorf("invalid package.json in %s: %w", meta.File, err)
+	}
+	if !packageName.MatchString(v.Name) || v.Name != expectedName {
+		return nil, fmt.Errorf("release tarball package mismatch: expected %q, got %q", expectedName, v.Name)
+	}
+	if v.Version != meta.Version {
+		return nil, fmt.Errorf("release tarball version mismatch: manifest %s, package.json %s", meta.Version, v.Version)
+	}
+	if !c.platformOK(&v) {
+		return nil, fmt.Errorf("%s@%s does not support %s-%s", v.Name, v.Version, c.goos, c.goarch)
+	}
+	for _, hook := range []string{"preinstall", "install", "postinstall", "prepare"} {
+		if v.Scripts[hook] != "" {
+			fmt.Fprintf(c.log, "lminstall: %s@%s declares a %s script; lifecycle scripts are never executed\n", v.Name, v.Version, hook)
+		}
+	}
+	dir := filepath.Join(plan.root, filepath.FromSlash(v.Name))
+	if err = os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return nil, err
+	}
+	if err = os.Rename(stage, dir); err != nil {
+		return nil, err
+	}
+	n := &npmNode{name: v.Name, ver: &v, dir: dir}
+	plan.nodes[dir] = n
+	return n, nil
+}
 
 type npmVersion struct {
 	Name                 string                             `json:"name"`
@@ -416,9 +692,13 @@ func (c *npmClient) fetchPackages(ctx context.Context, names []string) error {
 	return errors.Join(errs...)
 }
 
-// npmInstallInto resolves and installs the requested root package (a registry
+// installInto resolves and installs the requested root package (a registry
 // spec such as name@latest, or a GitHub project URL) into a fresh prefix.
 func (c *npmClient) installInto(ctx context.Context, prefix, spec, goos string) (*npmNode, error) {
+	return c.installIntoWithRelease(ctx, prefix, spec, "", "", goos)
+}
+
+func (c *npmClient) installIntoWithRelease(ctx context.Context, prefix, spec, releaseRepo, installedPrefix, goos string) (*npmNode, error) {
 	nodeModules := filepath.Join(prefix, "lib", "node_modules")
 	if goos == "windows" {
 		nodeModules = filepath.Join(prefix, "node_modules")
@@ -449,22 +729,47 @@ func (c *npmClient) installInto(ctx context.Context, prefix, spec, goos string) 
 		if !packageName.MatchString(name) {
 			return nil, fmt.Errorf("invalid npm package name %q", name)
 		}
-		pk, err := c.packument(ctx, name)
-		if err != nil {
-			return nil, err
+		installed := ""
+		if installedPrefix != "" {
+			installed = installedNPMVersion(installedPrefix, goos, name)
 		}
-		ver, err := pk.resolve(rng)
-		if err != nil {
-			return nil, err
+		if releaseRepo != "" && (rng == "latest" || rng == "") {
+			meta, fallback, err := c.fetchReleaseTarballManifest(ctx, releaseRepo)
+			if err == nil {
+				if err = refuseOlder(meta.Version, installed); err != nil {
+					return nil, err
+				}
+				root, err = c.installReleaseTarballRoot(ctx, plan, tmp, name, releaseRepo, meta)
+				if err != nil {
+					return nil, err
+				}
+			} else if fallback {
+				fmt.Fprintf(c.log, "lminstall: GitHub release %s unavailable (%v); falling back to npm\n", releaseRepo, err)
+			} else {
+				return nil, err
+			}
 		}
-		if !c.platformOK(ver) {
-			return nil, fmt.Errorf("%s@%s does not support %s-%s", name, ver.Version, c.goos, c.goarch)
+		if root == nil {
+			pk, err := c.packument(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+			ver, err := pk.resolve(rng)
+			if err != nil {
+				return nil, err
+			}
+			if err = refuseOlder(ver.Version, installed); err != nil {
+				return nil, err
+			}
+			if !c.platformOK(ver) {
+				return nil, fmt.Errorf("%s@%s does not support %s-%s", name, ver.Version, c.goos, c.goarch)
+			}
+			root = &npmNode{name: name, ver: ver, dir: filepath.Join(nodeModules, filepath.FromSlash(name))}
+			if err = c.materialize(ctx, root, tmp); err != nil {
+				return nil, err
+			}
+			plan.nodes[root.dir] = root
 		}
-		root = &npmNode{name: name, ver: ver, dir: filepath.Join(nodeModules, filepath.FromSlash(name))}
-		if err = c.materialize(ctx, root, tmp); err != nil {
-			return nil, err
-		}
-		plan.nodes[root.dir] = root
 	}
 	plan.order = append(plan.order, root)
 	plan.topLevel = root
@@ -859,7 +1164,22 @@ func (m *Manager) npm(ctx context.Context, p Provider, r Recipe, dir string) (st
 		}
 	}()
 	client := newNPMClient(m, m.Log)
-	root, e := client.installInto(ctx, stage, r.Package, m.OS)
+	// Only a release-backed package has two sources that can disagree on "latest".
+	current := ""
+	if r.Repository != "" {
+		current = filepath.Join(dir, "npm")
+	}
+	root, e := client.installIntoWithRelease(ctx, stage, r.Package, r.Repository, current, m.OS)
+	var older *olderVersionError
+	if errors.As(e, &older) {
+		bin := filepath.ToSlash(m.expand(r.Bin, dir))
+		if version, err := m.verify(ctx, p, r, bin); err == nil {
+			fmt.Fprintf(m.Log, "lminstall: %v; keeping it\n", older)
+			return bin, m.expand(r.BinDir, dir), version, nil
+		}
+		// The newer installation does not run: an older one that does is a repair.
+		root, e = client.installIntoWithRelease(ctx, stage, r.Package, r.Repository, "", m.OS)
+	}
 	if e != nil {
 		return "", "", "", e
 	}
