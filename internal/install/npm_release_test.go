@@ -441,3 +441,56 @@ func TestCatalogLMCTLUsesGitHubReleaseRepository(t *testing.T) {
 		}
 	}
 }
+
+func TestNPMReleaseOutageNeverInstallsOlderNPMVersion(t *testing.T) {
+	const name = "@lmctl-ai/lmctl"
+	files := func(version string) map[string]string {
+		return map[string]string{"package.json": `{"name":"` + name + `","version":"` + version + `","bin":{"lmctl":"bin/lmctl"}}`, "bin/lmctl": "#!/usr/bin/env node\n"}
+	}
+	tb := npmTarball(t, files("0.2.547"))
+	manifest, _ := json.Marshal(testReleaseManifest("0.2.547", "lmctl.tgz", tb))
+	down := false
+	m, logBuf, _, _ := setupGitHubAndNPMFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if down {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		} else if strings.HasSuffix(r.URL.Path, "/latest.json") {
+			w.Write(manifest)
+		} else {
+			w.Write(tb)
+		}
+	}, map[string]map[string]fakePkg{name: {"0.2.546": {meta: map[string]any{"bin": map[string]string{"lmctl": "bin/lmctl"}}, files: files("0.2.546")}}}, map[string]string{name: "0.2.546"})
+	if _, err := m.Apply(context.Background(), "install", "lmctl"); err != nil {
+		t.Fatal(err)
+	}
+	down = true
+	res, err := m.Apply(context.Background(), "upgrade", "lmctl")
+	if err != nil || res.State != "installed" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if got := installedNPMVersion(filepath.Join(m.dir("lmctl"), "npm"), m.OS, name); got != "0.2.547" {
+		t.Fatalf("installed %s\n%s", got, logBuf)
+	}
+}
+
+func TestNPMReleaseStalledDownloadFails(t *testing.T) {
+	old := releaseIdleTimeout
+	releaseIdleTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { releaseIdleTimeout = old })
+	tb := npmTarball(t, map[string]string{"package.json": `{"name":"@lmctl-ai/lmctl","version":"0.2.547"}`})
+	manifest, _ := json.Marshal(testReleaseManifest("0.2.547", "lmctl.tgz", tb))
+	m, _, _, _ := setupGitHubAndNPMFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/latest.json") {
+			w.Write(manifest)
+			return
+		}
+		w.Write(tb[:len(tb)/2])
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}, nil, nil)
+	if _, err := m.Apply(context.Background(), "install", "lmctl"); err == nil || !strings.Contains(err.Error(), "no data for") {
+		t.Fatalf("expected a stalled download to fail, got %v", err)
+	}
+}
