@@ -41,6 +41,7 @@ type ruleHooks struct {
 	npmStage   string
 	binRel     string
 	binDirRel  string
+	isBareFile bool
 	linkCmd    string
 	linkFile   string
 	linkMode   string
@@ -166,6 +167,16 @@ func (h *ruleHooks) Unpack(entry, digest string) error {
 	} else {
 		binPath = h.archive
 		h.archive = ""
+		h.isBareFile = true
+		if entry != "" {
+			named := filepath.Join(h.stage, filepath.Base(entry))
+			if named != binPath {
+				if err := os.Rename(binPath, named); err != nil {
+					return err
+				}
+				binPath = named
+			}
+		}
 	}
 	if binPath != "" {
 		if digest != "" {
@@ -231,7 +242,7 @@ func (h *ruleHooks) Publish(version string) error {
 			binDir = "npm"
 		}
 		staged := filepath.ToSlash(filepath.Join(filepath.Base(h.npmStage), strings.TrimPrefix(bin, "npm/")))
-		r := Recipe{Channel: "npm", Bin: bin, BinDir: binDir}
+		r := Recipe{Channel: "npm", Bin: bin, BinDir: binDir, Env: h.m.recipeEnv(h.id)}
 		p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
 		if existing, err := h.m.Manifest.Provider(h.id); err == nil {
 			p.LaunchConfig = existing.LaunchConfig
@@ -265,21 +276,91 @@ func (h *ruleHooks) Publish(version string) error {
 	if h.binRel == "" {
 		return errors.New("publish requires an unpacked executable")
 	}
-	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode}
-	p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
-	if existing, err := h.m.Manifest.Provider(h.id); err == nil {
-		p.Source = existing.Source
+	if h.isBareFile && h.linkFile != "" {
+		curPath := filepath.Join(h.dir, filepath.FromSlash(h.binRel))
+		named := filepath.Join(h.stage, filepath.Base(h.linkFile))
+		if named != curPath {
+			if err := os.Rename(curPath, named); err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(h.dir, named)
+			if err != nil {
+				return err
+			}
+			h.binRel = filepath.ToSlash(rel)
+		}
 	}
-	ver, err := h.m.verifiedVersion(h.ctx, p, r, h.binRel, strings.TrimPrefix(version, "v"))
+	r := Recipe{Channel: "release", Bin: h.binRel, BinDir: "bin", Launcher: h.linkMode, Env: h.m.recipeEnv(h.id)}
+	p := Provider{ID: h.id, Binary: cmd, Recipes: map[string]Recipe{h.m.OS: r}}
+	existing, hasExisting := h.m.Manifest.Provider(h.id)
+	existingChannel := ""
+	if hasExisting == nil {
+		p.Source = existing.Source
+		existingChannel = existing.Recipe(h.m.OS).Channel
+	}
+	cleanVer := strings.TrimPrefix(version, "v")
+	ver, err := h.m.verifiedVersion(h.ctx, p, r, h.binRel, cleanVer)
 	if err != nil {
 		return err
 	}
-	if err = h.m.publishLauncher(p, h.binRel); err != nil {
-		return err
+	switch existingChannel {
+	case "claude":
+		exe := cmd
+		if h.m.OS == "windows" {
+			exe += ".exe"
+		}
+		finalRel := filepath.ToSlash(filepath.Join("versions", cleanVer, exe))
+		dest, err := relative(h.dir, finalRel)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if err = copyExecutable(filepath.Join(h.dir, filepath.FromSlash(h.binRel)), dest); err != nil {
+			return err
+		}
+		h.binRel = finalRel
+		h.channel = "claude"
+		r.Channel = "claude"
+		r.Bin = finalRel
+		p.Recipes[h.m.OS] = r
+		if err = h.m.publishLauncher(p, finalRel); err != nil {
+			return err
+		}
+		h.verified = ver
+		return h.writeReceipt(p)
+	case "update-manifest":
+		exe := cmd
+		if h.m.OS == "windows" {
+			exe += ".exe"
+		}
+		finalRel := filepath.ToSlash(filepath.Join("bin", exe))
+		dest, err := relative(h.dir, finalRel)
+		if err != nil {
+			return err
+		}
+		if err = os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+			return err
+		}
+		if err = copyExecutable(filepath.Join(h.dir, filepath.FromSlash(h.binRel)), dest); err != nil {
+			return err
+		}
+		h.binRel = finalRel
+		h.channel = "update-manifest"
+		r.Channel = "update-manifest"
+		r.Bin = finalRel
+		p.Recipes[h.m.OS] = r
+		h.verified = ver
+		return h.writeReceipt(p)
+	default:
+		if err = h.m.publishLauncher(p, h.binRel); err != nil {
+			return err
+		}
+		h.verified = ver
+		h.keepStage = true
+		return h.writeReceipt(p)
 	}
-	h.verified = ver
-	h.keepStage = true
-	return h.writeReceipt(p)
 }
 
 // replaceDir puts stage at final. The previous directory is only removed after
@@ -326,6 +407,15 @@ func (h *ruleHooks) writeReceipt(p Provider) error {
 	return nil
 }
 
+// recipeEnv keeps the environment the catalog runs a program in: some must not
+// see the home directory of the person while their version is checked.
+func (m *Manager) recipeEnv(id string) map[string]string {
+	if p, err := m.Manifest.Provider(id); err == nil {
+		return p.Recipe(m.OS).Env
+	}
+	return nil
+}
+
 // RuleStatus reports a program installed from a rule, from its receipt alone:
 // a program that only the rules know has no catalog entry.
 func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
@@ -349,10 +439,14 @@ func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
 		return res, nil
 	}
 	res.Channel = rec.Channel
-	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir}
+	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir, Env: m.recipeEnv(id)}
 	p := Provider{ID: id, Binary: id, Recipes: map[string]Recipe{m.OS: r}}
 	if existing, err := m.Manifest.Provider(id); err == nil {
 		p.LaunchConfig, res.Source = existing.LaunchConfig, existing.Source
+		if existing.Recipe(m.OS).Channel == "claude" && rec.Channel != "claude" {
+			res.State, res.Reason = "incomplete", "installation method changed; run lminstall install "+id+" to use the official native method"
+			return res, nil
+		}
 	}
 	version, err := m.verify(ctx, p, r, rec.Bin)
 	if err == nil && usesLauncher(r.Channel) {
