@@ -49,6 +49,9 @@ type ruleHooks struct {
 	keepStage  bool
 	result     Result
 	publishErr error
+	npmName    string // of the package in a fetched file
+	npmVersion string
+	keptNPM    string // what the newer installation, which stays, reports
 }
 
 func (h *ruleHooks) Cleanup() {
@@ -209,6 +212,10 @@ func (h *ruleHooks) NPM(spec string) error {
 	h.npmStage = stage
 	npm := newNPMClient(h.m, h.m.Log)
 	var root *npmNode
+	h.channel = "npm"
+	if at := strings.LastIndex(spec, "@"); at > 0 && h.keepNewerNPM(spec[:at], spec[at+1:]) {
+		return nil
+	}
 	if spec == "" {
 		if h.archive == "" {
 			return errors.New("npm with empty spec requires a prior fetch")
@@ -223,17 +230,42 @@ func (h *ruleHooks) NPM(spec string) error {
 		root, err = npm.installLocalTarball(h.ctx, stage, h.archive, expectedName, "", h.m.OS)
 		os.Remove(h.archive)
 		h.archive = ""
+		if err == nil {
+			h.npmName, h.npmVersion = root.name, root.ver.Version
+		}
 	} else {
 		root, err = npm.installInto(h.ctx, stage, spec, h.m.OS)
 	}
 	if err != nil {
 		return err
 	}
-	if err = linkBins(stage, h.m.OS, root); err != nil {
-		return err
+	return linkBins(stage, h.m.OS, root)
+}
+
+// keepNewerNPM keeps a working installation that is newer than the selected
+// version: the two sources of a release-backed package can disagree on "latest".
+func (h *ruleHooks) keepNewerNPM(name, selected string) bool {
+	p, err := h.m.Manifest.Provider(h.id)
+	if err != nil {
+		return false
 	}
-	h.channel = "npm"
-	return nil
+	r := p.Recipe(h.m.OS)
+	if r.Channel != "npm" || r.Repository == "" {
+		return false
+	}
+	older := refuseOlder(selected, installedNPMVersion(filepath.Join(h.dir, "npm"), h.m.OS, name))
+	if older == nil {
+		return false
+	}
+	version, err := h.m.verify(h.ctx, p, r, filepath.ToSlash(h.m.expand(r.Bin, h.dir)))
+	if err != nil {
+		return false // the newer one does not run: an older one is a repair
+	}
+	if h.m.Log != nil {
+		fmt.Fprintf(h.m.Log, "lminstall: %v; keeping it\n", older)
+	}
+	h.keptNPM = version
+	return true
 }
 
 func (h *ruleHooks) Link(command, file, mode string) error {
@@ -264,6 +296,13 @@ func (h *ruleHooks) Publish(version string) error {
 		if existing, err := h.m.Manifest.Provider(h.id); err == nil {
 			p.LaunchConfig = existing.LaunchConfig
 			p.Source = existing.Source
+		}
+		if h.npmVersion != "" && h.npmVersion != version {
+			return fmt.Errorf("release tarball version mismatch: manifest %s, package.json %s", version, h.npmVersion)
+		}
+		if h.keptNPM != "" || (h.npmName != "" && h.keepNewerNPM(h.npmName, version)) {
+			h.binRel, h.binDirRel, h.verified = bin, binDir, h.keptNPM
+			return h.writeReceipt(p)
 		}
 		if h.m.OS == "windows" {
 			if err := h.m.checkNPMLauncher(p, staged); err != nil {
@@ -430,6 +469,20 @@ func (h *ruleHooks) Publish(version string) error {
 	}
 }
 
+// removeUnused removes a new program directory in which nothing was installed:
+// it would look like a started installation.
+func removeUnused(dir string) {
+	entries, err := os.ReadDir(dir)
+	for _, e := range entries {
+		if n := e.Name(); n != ".lminstall-owner" && (n != "bin" && n != "home" || os.Remove(filepath.Join(dir, n)) != nil) {
+			return
+		}
+	}
+	if err == nil && os.Remove(filepath.Join(dir, ".lminstall-owner")) == nil {
+		os.Remove(dir)
+	}
+}
+
 // replaceDir puts stage at final. The previous directory is only removed after
 // that, so a failure keeps it and a crash can lose it only between two renames.
 func replaceDir(stage, final string) error {
@@ -507,8 +560,11 @@ func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
 	}
 	res.Channel = rec.Channel
 	r := Recipe{Channel: rec.Channel, Bin: rec.Bin, BinDir: rec.BinDir, Env: m.recipeEnv(id)}
-	p := Provider{ID: id, Binary: id, Recipes: map[string]Recipe{m.OS: r}}
+	p := Provider{ID: id, Binary: id}
 	if existing, err := m.Manifest.Provider(id); err == nil {
+		if existing.Binary != "" {
+			p.Binary = existing.Binary // the command can have another name than the program
+		}
 		p.LaunchConfig, res.Source = existing.LaunchConfig, existing.Source
 		wantCh := existing.Recipe(m.OS).Channel
 		if (wantCh == "kimi" || wantCh == "muse" || wantCh == "hermes" || wantCh == "claude") && rec.Channel != wantCh {
@@ -516,6 +572,10 @@ func (m *Manager) RuleStatus(ctx context.Context, id string) (Result, error) {
 			return res, nil
 		}
 	}
+	if info, e := os.Lstat(filepath.Join(dir, "bin", p.Binary)); e == nil && info.Mode().IsRegular() {
+		r.Launcher = "exec"
+	}
+	p.Recipes = map[string]Recipe{m.OS: r}
 	version, err := m.verify(ctx, p, r, rec.Bin)
 	if err == nil && usesLauncher(r.Channel) {
 		err = m.checkLauncher(p, rec.Bin)
@@ -573,7 +633,8 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 
 	dir := m.dir(id)
 	_, err = os.Lstat(dir)
-	if errors.Is(err, os.ErrNotExist) {
+	created := errors.Is(err, os.ErrNotExist)
+	if created {
 		if op == "uninstall" {
 			return res, nil
 		}
@@ -667,6 +728,9 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 	if err != nil {
 		res.State = "incomplete"
 		res.Reason = err.Error()
+		if created {
+			removeUnused(dir)
+		}
 		return res, err
 	}
 	if len(plans) != 1 {
@@ -676,6 +740,9 @@ func (m *Manager) ApplyRule(ctx context.Context, op, id string, opts RuleOptions
 	if pl.Status == "unavailable" {
 		res.State = "unavailable"
 		res.Reason = pl.Reason
+		if created {
+			removeUnused(dir)
+		}
 		return res, errors.New(pl.Reason)
 	}
 	if pl.Status != "ok" {

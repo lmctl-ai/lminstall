@@ -164,14 +164,18 @@ fn is_stable_v_tag(tag: string) -> bool {
 }
 
 fn github_release_stable(j: Job, repo: string, file: string, sums_name: string, exe: string, cmd: string, link_mode: string) -> void {
-  let endpoint = "https://api.github.com/repos/" + repo + "/releases?per_page=50";
+  let first = json_parse(j.read("https://api.github.com/repos/" + repo + "/releases/latest"));
+  let direct = first.get("status").as_int() == 403 || first.get("status").as_int() == 429;
+  if (first.get("ok").as_bool()) { direct = is_stable_v_tag(json_parse(first.get("body").as_string()).get("tag_name").as_string()); }
+  let endpoint = "https://api.github.com/repos/" + repo + "/releases?per_page=10";
+  if (direct) { endpoint = ""; }
   let matched_tag = "";
   let url = "";
   let digest = "";
   let sums_url = "";
   let found_release = false;
   let pages = 0;
-  while (endpoint != "" && !found_release && pages < 10) {
+  while (endpoint != "" && !found_release && pages < 40) {
     pages = pages + 1;
     let env = json_parse(j.read(endpoint));
     if (!env.get("ok").as_bool()) {
@@ -217,7 +221,9 @@ fn github_release_stable(j: Job, repo: string, file: string, sums_name: string, 
       }
     }
   }
-  if (!found_release) {
+  if (direct) {
+    github_release_ext(j, repo, file, "", sums_name, exe, cmd, link_mode);
+  } else if (!found_release) {
     j.stop("error", "no matching release found for " + repo);
   } else if (j.want(matched_tag)) {
     if (url == "") {
@@ -332,14 +338,21 @@ fn lmctl(j: Job) -> void implements Program {
     if (meta.has("size") && meta.get("size").kind() == "int") {
       size = meta.get("size").to_json();
     }
-    if (j.want(version)) {
+    if (!is_stable_v_tag("v" + version) || size == "" || size == "0" || !str_ends_with(file, ".tgz") || str_contains(file, "/") || str_contains(file, "..")) {
+      j.stop("error", "invalid lmctl release manifest");
+    } else if (j.want(version)) {
       j.fetch("https://github.com/lmctl-ai/lmctl/releases/download/v" + version + "/" + file, "sha256:" + sha, size);
       j.npm("");
       j.link("lmctl", "lmctl", "");
       j.publish();
     }
   } else {
-    npm_latest(j, "@lmctl-ai/lmctl", "lmctl");
+    let status = env.get("status").as_int();
+    if (status == 0 || status == 403 || status == 404 || status == 429 || status >= 500) {
+      npm_latest(j, "@lmctl-ai/lmctl", "lmctl");
+    } else {
+      j.stop("error", "cannot read the lmctl release manifest");
+    }
   }
 }
 
@@ -427,8 +440,11 @@ fn kimi(j: Job) -> void implements Program {
           exe = "kimi.exe";
         }
         let target = os_name + "-" + j.cpu();
-        let platforms = json_parse(mbody).get("platforms");
-        if (!platforms.has(target)) {
+        let manifest = json_parse(mbody);
+        let platforms = manifest.get("platforms");
+        if (manifest.get("version").as_string() != version) {
+          j.stop("error", "Kimi manifest is for another version than " + version);
+        } else if (!platforms.has(target)) {
           j.stop("unavailable", "no Kimi build for " + target);
         } else {
           let asset = platforms.get(target);
@@ -469,8 +485,11 @@ fn muse(j: Job) -> void implements Program {
           exe = "muse.exe";
         }
         let key = arch + "_" + os_name;
-        let artifacts = json_parse(rbody).get("artifacts");
-        if (!artifacts.has(key)) {
+        let release = json_parse(rbody);
+        let artifacts = release.get("artifacts");
+        if (ch.get("channel").as_string() != "muse-stable" || release.get("version").as_string() != version || release.get("checksum_algorithm").as_string() != "sha256") {
+          j.stop("error", "invalid Muse release manifest for " + version);
+        } else if (!artifacts.has(key)) {
           j.stop("unavailable", "no Muse build for " + key);
         } else {
           let asset = artifacts.get(key);

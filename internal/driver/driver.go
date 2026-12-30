@@ -282,6 +282,15 @@ func (j *job) read(rawURL string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("User-Agent", "lminstall")
+	// As without rules: a token only raises the API quota and goes to api.github.com alone.
+	if req.URL.Host == "api.github.com" {
+		for _, name := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+			if token := os.Getenv(name); token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+				break
+			}
+		}
+	}
 	resp, err := c.Do(req)
 	if err != nil {
 		// Propagate HTTPS policy failures instead of hiding them as unreachable.
