@@ -2,6 +2,10 @@ name: examples
 # Runs examples/*.sh against real providers and the released lmmock, so the
 # documented examples cannot rot. Not part of the release gate.
 on:
+  push:
+    branches: ['claude/**']
+  pull_request:
+    paths: ['examples/**', '.github/workflows/examples.yml']
   workflow_dispatch:
 permissions:
   contents: read

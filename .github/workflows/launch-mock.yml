@@ -1,5 +1,6 @@
 name: launch-mock
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       lmmock_ref:
